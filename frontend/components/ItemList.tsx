@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { Item, AccountDetail } from '../types';
-import { getItems, getAccountDetails, syncItemsFromAccount, updateItem } from '../services/api';
+import { getItems, getAccountDetails, syncItemsFromAccount, updateItem, updateItemMultiSpec, updateItemMultiQuantityShip } from '../services/api';
 import { Box, RefreshCw, ShoppingBag, Edit, Trash2, Plus, Save, X, Eye, EyeOff } from 'lucide-react';
 
 const ItemList: React.FC = () => {
@@ -101,28 +101,34 @@ const ItemList: React.FC = () => {
   };
 
   const toggleMultiSpec = async (item: Item) => {
+    const next = !item.is_multi_spec;
     try {
-      const updatedItems = items.map(i =>
+      await updateItemMultiSpec(item.cookie_id, item.item_id, next);
+      setItems(items.map(i =>
         i.cookie_id === item.cookie_id && i.item_id === item.item_id
-          ? { ...i, is_multi_spec: !i.is_multi_spec }
+          ? { ...i, is_multi_spec: next }
           : i
-      );
-      setItems(updatedItems);
+      ));
+      alert(`多规格已${next ? '开启' : '关闭'}并保存`);
     } catch (error) {
-      console.error('切换状态失败:', error);
+      console.error('切换多规格失败:', error);
+      alert('保存失败：' + (error as Error).message);
     }
   };
 
   const toggleMultiQty = async (item: Item) => {
+    const next = !item.is_multi_qty_ship;
     try {
-      const updatedItems = items.map(i =>
+      await updateItemMultiQuantityShip(item.cookie_id, item.item_id, next);
+      setItems(items.map(i =>
         i.cookie_id === item.cookie_id && i.item_id === item.item_id
-          ? { ...i, is_multi_qty_ship: !i.is_multi_qty_ship }
+          ? { ...i, is_multi_qty_ship: next, multi_quantity_delivery: next }
           : i
-      );
-      setItems(updatedItems);
+      ));
+      alert(`多数量发货已${next ? '开启' : '关闭'}并保存`);
     } catch (error) {
-      console.error('切换状态失败:', error);
+      console.error('切换多数量发货失败:', error);
+      alert('保存失败：' + (error as Error).message);
     }
   };
 

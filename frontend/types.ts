@@ -121,6 +121,8 @@ export interface Item {
   item_image?: string; // Inferred from common usage, though not explicitly in list model sometimes
   item_category?: string;
   is_multi_spec?: number | boolean;
+  is_multi_qty_ship?: boolean;
+  multi_quantity_delivery?: number | boolean;
   created_at?: string;
 }
 

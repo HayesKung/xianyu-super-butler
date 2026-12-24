@@ -459,6 +459,42 @@ if not os.path.exists(uploads_dir):
     logger.info(f"创建图片上传目录: {uploads_dir}")
 
 # 健康检查端点
+# ==================== 运行日志查看（脱敏） ====================
+@app.get('/logs')
+def get_runtime_logs(lines: int = 200, level: str = 'ALL', current_user: Dict[str, Any] = Depends(get_current_user)):
+    """返回当日运行日志尾部，服务端强制脱敏 Cookie / Token / API Key / Webhook。"""
+    import re, glob
+    lines = max(20, min(1000, int(lines or 200)))
+    level = (level or 'ALL').upper()
+    log_dir = os.path.join(os.path.dirname(__file__), 'logs')
+    files = sorted(glob.glob(os.path.join(log_dir, 'xianyu_*.log')), key=os.path.getmtime, reverse=True)
+    if not files:
+        return {'file': '', 'lines': 0, 'content': ''}
+
+    with open(files[0], 'r', encoding='utf-8', errors='ignore') as f:
+        raw_lines = f.readlines()
+
+    if level in ('ERROR', 'WARNING', 'INFO'):
+        raw_lines = [l for l in raw_lines if f'| {level}' in l]
+
+    tail = raw_lines[-lines:]
+
+    def _redact(text: str) -> str:
+        text = re.sub(r'(cookie2|XSRF-TOKEN|_m_h5_tk|_m_h5_tk_enc|sgcookie|unb|cna|t)=[^;\s]+', r'\1=<masked>', text)
+        text = re.sub(r'sk-[A-Za-z0-9_-]{16,}', 'sk-<masked>', text)
+        text = re.sub(r'bot\d{6,}:[A-Za-z0-9_-]+', 'bot<masked>', text)
+        text = re.sub(r'(key=)[A-Za-z0-9-]{16,}', r'\1<masked>', text)
+        text = re.sub(r'(api_key=)[^,\s]+', r'\1<masked>', text)
+        text = re.sub(r'<cookie masked len=\d+>', '<cookie masked>', text)
+        return text
+
+    return {
+        'file': os.path.basename(files[0]),
+        'lines': len(tail),
+        'content': ''.join(_redact(l) for l in tail),
+    }
+
+
 @app.get('/health')
 async def health_check():
     """健康检查端点，用于Docker健康检查和负载均衡器"""
@@ -512,7 +548,7 @@ async def serve_frontend():
     index_path = os.path.join(static_dir, 'index.html')
     if os.path.exists(index_path):
         with open(index_path, 'r', encoding='utf-8') as f:
-            return HTMLResponse(f.read())
+            return HTMLResponse(f.read(), headers={'Cache-Control': 'no-store, max-age=0'})
     else:
         return HTMLResponse('<h3>Frontend not found. Please build the frontend first.</h3>')
 

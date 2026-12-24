@@ -34,6 +34,8 @@ export const getAccountDetails = async (): Promise<AccountDetail[]> => {
     remark: item.remark,
     note: item.remark,
     pause_duration: item.pause_duration,
+    cookie_length: item.cookie_length ?? 0,
+    cookie_fields: item.cookie_fields ?? 0,
     username: item.username || '',
     login_password: '',
     show_browser: item.show_browser,
@@ -223,7 +225,25 @@ export const getCardDetails = async (cardId: string): Promise<any> => {
 // Items
 export const getItems = async (): Promise<Item[]> => {
     const res = await get<any>('/items');
-    return Array.isArray(res) ? res : (res.items || []);
+    const list = Array.isArray(res) ? res : (res.items || []);
+    // 统一多数量发货字段：后端列名为 multi_quantity_delivery
+    return list.map((item: any) => ({
+        ...item,
+        is_multi_qty_ship: Boolean(item.multi_quantity_delivery ?? item.is_multi_qty_ship ?? false),
+        is_multi_spec: Boolean(item.is_multi_spec ?? false),
+    }));
+}
+
+export const updateItemMultiSpec = async (cookieId: string, itemId: string, isMultiSpec: boolean): Promise<any> => {
+    return put(`/items/${cookieId}/${itemId}/multi-spec`, { is_multi_spec: isMultiSpec });
+}
+
+export const updateItemMultiQuantityShip = async (cookieId: string, itemId: string, enabled: boolean): Promise<any> => {
+    return put(`/items/${cookieId}/${itemId}/multi-quantity-delivery`, { multi_quantity_delivery: enabled });
+}
+
+export const getRuntimeLogs = async (lines = 200, level = 'ALL'): Promise<{ file: string; lines: number; content: string }> => {
+    return get('/logs', { lines, level });
 }
 
 export const syncItemsFromAccount = async (cookieId: string): Promise<any> => {

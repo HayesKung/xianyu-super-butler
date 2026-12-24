@@ -32,6 +32,7 @@ const AccountList: React.FC = () => {
   const [qrStatus, setQrStatus] = useState<string>('pending');
   const [activeModal, setActiveModal] = useState<ModalType>(null);
   const [editingAccount, setEditingAccount] = useState<AccountDetail | null>(null);
+  const [deletingAccount, setDeletingAccount] = useState<AccountDetail | null>(null);
 
   // 编辑表单状态
   const [editForm, setEditForm] = useState({
@@ -95,10 +96,19 @@ const AccountList: React.FC = () => {
     loadAccounts();
   };
 
-  const handleDelete = async (id: string) => {
-    if (confirm('确认删除该账号吗？')) {
-      await deleteAccount(id);
+  const handleDelete = async () => {
+    if (!deletingAccount) return;
+    setSaving(true);
+    try {
+      await deleteAccount(deletingAccount.id);
+      alert(`账号 ${deletingAccount.id} 已删除`);
+      setDeletingAccount(null);
       loadAccounts();
+    } catch (error) {
+      console.error('删除账号失败:', error);
+      alert('删除失败：' + (error as Error).message);
+    } finally {
+      setSaving(false);
     }
   };
 
@@ -179,10 +189,31 @@ const AccountList: React.FC = () => {
 
       await Promise.all(promises);
       setActiveModal(null);
+      alert(`账号 ${editingAccount.id} 配置已保存`);
       loadAccounts();
     } catch (error) {
       console.error('更新账号失败:', error);
-      alert('更新失败，请重试');
+      alert('更新失败：' + (error as Error).message);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  // 每个账号卡片独立的保存按钮（只保存该卡片配置，不触发全局保存）
+  const handleCardSave = async (account: AccountDetail) => {
+    setSaving(true);
+    try {
+      const tasks: Promise<any>[] = [
+        updateAccountRemark(account.id, account.remark || account.note || ''),
+        updateAccountAutoConfirm(account.id, Boolean(account.auto_confirm)),
+        updateAccountPauseDuration(account.id, account.pause_duration || 0),
+      ];
+      await Promise.all(tasks);
+      alert(`账号 ${account.id} 配置已保存（Cookie ${account.cookie_length ?? 0} 字符）`);
+      loadAccounts();
+    } catch (error) {
+      console.error('保存账号配置失败:', error);
+      alert('保存失败：' + (error as Error).message);
     } finally {
       setSaving(false);
     }
@@ -195,10 +226,11 @@ const AccountList: React.FC = () => {
     try {
       await updateAccountAISettings(editingAccount.id, aiSettings);
       setActiveModal(null);
+      alert(`账号 ${editingAccount.id} AI设置已保存`);
       loadAccounts();
     } catch (error) {
       console.error('更新AI设置失败:', error);
-      alert('更新失败，请重试');
+      alert('更新失败：' + (error as Error).message);
     } finally {
       setSaving(false);
     }
@@ -281,13 +313,24 @@ const AccountList: React.FC = () => {
                     )}
                 </div>
                 <p className="text-sm text-gray-500 font-medium mb-3">{account.remark || account.note || '暂无备注'}</p>
-                <div className="flex gap-2">
+                <div className="flex gap-2 flex-wrap">
+                   <span className={`text-xs px-3 py-1.5 rounded-lg font-bold flex items-center gap-1.5 ${(account.cookie_length ?? 0) > 50 ? 'bg-emerald-50 text-emerald-700' : 'bg-red-50 text-red-700'}`}>
+                     <Key className="w-3 h-3"/> Cookie {account.cookie_length ?? 0} 字符{account.cookie_fields ? ` · ${account.cookie_fields} 字段` : ''}
+                   </span>
                    {account.auto_confirm && <span className="text-xs bg-yellow-50 text-yellow-700 px-3 py-1.5 rounded-lg font-bold flex items-center gap-1.5"><MessageSquare className="w-3 h-3"/> 自动回复</span>}
                    {account.pause_duration > 0 && <span className="text-xs bg-blue-50 text-blue-700 px-3 py-1.5 rounded-lg font-bold flex items-center gap-1.5"><Clock className="w-3 h-3"/> 暂停{account.pause_duration}分钟</span>}
                 </div>
               </div>
             </div>
             <div className="flex items-center gap-3">
+                <button
+                    onClick={() => handleCardSave(account)}
+                    disabled={saving}
+                    className="flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-[#FFE815] text-black font-bold text-sm hover:brightness-95 disabled:opacity-50"
+                    title="保存本账号配置"
+                >
+                    <Save className="w-4 h-4" /> 保存
+                </button>
                 <button
                     onClick={() => openEditModal(account)}
                     className="p-3 rounded-xl hover:bg-gray-100 transition-colors text-gray-600"
@@ -309,8 +352,9 @@ const AccountList: React.FC = () => {
                     <Power className="w-5 h-5" />
                 </button>
                 <button
-                    onClick={() => handleDelete(account.id)}
+                    onClick={() => setDeletingAccount(account)}
                     className="p-3 rounded-xl hover:bg-red-100 transition-colors text-red-500"
+                    title="删除账号"
                 >
                     <Trash2 className="w-5 h-5" />
                 </button>
@@ -365,6 +409,32 @@ const AccountList: React.FC = () => {
                           </div>
 
                           <p className="text-xs text-gray-400 font-medium bg-gray-50 py-2 rounded-xl">二维码有效期为5分钟，请尽快扫码。</p>
+                      </div>
+                  </div>
+              </div>
+          </div>,
+          document.body
+      )}
+
+      {/* 删除账号确认弹窗（不使用浏览器 confirm，避免被拦截导致按钮无反应） */}
+      {deletingAccount && createPortal(
+          <div className="modal-overlay-centered">
+              <div className="modal-container" style={{maxWidth: '26rem'}}>
+                  <div className="modal-body space-y-5">
+                      <h3 className="text-xl font-extrabold text-gray-900">确认删除账号？</h3>
+                      <p className="text-sm text-gray-600">
+                          将删除账号 <span className="font-mono font-bold">{deletingAccount.id}</span> 及其本机 Cookie，需重新扫码登录。
+                      </p>
+                      <div className="flex gap-3 justify-end">
+                          <button
+                              onClick={() => setDeletingAccount(null)}
+                              className="px-5 py-2.5 rounded-xl bg-gray-100 text-gray-700 font-bold"
+                          >取消</button>
+                          <button
+                              onClick={handleDelete}
+                              disabled={saving}
+                              className="px-5 py-2.5 rounded-xl bg-red-500 text-white font-bold disabled:opacity-50"
+                          >{saving ? '删除中...' : '确认删除'}</button>
                       </div>
                   </div>
               </div>

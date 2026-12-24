@@ -101,6 +101,7 @@ const Rules: React.FC = () => {
     try {
       await updateShippingRule(editingShippingRule);
       setShowShippingModal(false);
+      alert('发货规则已保存');
       refresh();
     } catch (error) {
       console.error('保存发货规则失败:', error);
@@ -130,6 +131,7 @@ const Rules: React.FC = () => {
     try {
       await updateReplyRule(editingReplyRule, selectedAccountId);
       setShowReplyModal(false);
+      alert('回复规则已保存');
       refresh();
     } catch (error) {
       console.error('保存回复规则失败:', error);

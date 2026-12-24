@@ -106,10 +106,11 @@ const CardList: React.FC = () => {
 
       await updateCard(selectedCard.id, updateData);
       setShowEditModal(false);
+      alert('卡密已保存');
       getCards().then(setCards);
     } catch (error) {
       console.error('更新卡密失败:', error);
-      alert('更新失败，请重试');
+      alert('更新失败：' + (error as Error).message);
     }
   };
 

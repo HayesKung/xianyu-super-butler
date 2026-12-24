@@ -209,7 +209,8 @@ class CookieManager:
             return self.loop.create_task(self._remove_cookie_async(cookie_id))
         else:
             fut = asyncio.run_coroutine_threadsafe(self._remove_cookie_async(cookie_id), self.loop)
-            return fut.result()
+            # 加超时，避免删除活跃账号时请求永久挂起（前端表现为"按钮无反应"）
+            return fut.result(timeout=15)
 
     # 更新 Cookie 值
     def update_cookie(self, cookie_id: str, new_value: str, save_to_db: bool = True):
