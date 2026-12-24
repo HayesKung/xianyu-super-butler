@@ -812,3 +812,6 @@ frontend/coverage/
 .spec-workflow
 .cursor
 .claude
+
+# 本机推送凭据配置（不要提交）
+push_config.json

@@ -344,9 +344,9 @@ export const getAccountAISettings = async (cookieId: string): Promise<AIReplySet
 export const updateAccountAISettings = async (cookieId: string, settings: Partial<AIReplySettings>): Promise<ApiResponse> => {
   const payload = {
     ai_enabled: settings.ai_enabled ?? false,
-    model_name: settings.model_name ?? 'qwen-plus',
+    model_name: settings.model_name ?? 'gpt-6-luna',
     api_key: settings.api_key ?? '',
-    base_url: settings.base_url ?? 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+    base_url: settings.base_url ?? 'https://api.openai.com/v1',
     max_discount_percent: settings.max_discount_percent ?? 10,
     max_discount_amount: settings.max_discount_amount ?? 100,
     max_bargain_rounds: settings.max_bargain_rounds ?? 3,
@@ -470,3 +470,8 @@ export const deleteDefaultReply = async (cookieId: string): Promise<ApiResponse>
 export const clearDefaultReplyRecords = async (cookieId: string): Promise<ApiResponse> => {
   return post(`/api/default-reply/${cookieId}/clear-records`, {});
 };
+
+// 实时消息推送（本机配置）
+export const getPushConfig = async (): Promise<any> => get('/push-config');
+export const updatePushConfig = async (data: any): Promise<any> => put('/push-config', data);
+export const testPush = async (): Promise<any> => post('/push-test', {});

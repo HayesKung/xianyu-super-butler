@@ -104,7 +104,7 @@ const Rules: React.FC = () => {
       refresh();
     } catch (error) {
       console.error('保存发货规则失败:', error);
-      alert('保存失败，请重试');
+      alert('保存失败：' + (error as Error).message);
     }
   };
 
@@ -133,7 +133,7 @@ const Rules: React.FC = () => {
       refresh();
     } catch (error) {
       console.error('保存回复规则失败:', error);
-      alert('保存失败，请重试');
+      alert('保存失败：' + (error as Error).message);
     }
   };
 

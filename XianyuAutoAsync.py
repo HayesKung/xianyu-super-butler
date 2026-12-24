@@ -23,6 +23,7 @@ import sys
 import aiohttp
 from collections import defaultdict
 from db_manager import db_manager
+import push_notify
 
 # 滑块验证补丁已废弃，使用集成的 Playwright 登录方法
 # 不再需要猴子补丁，所有功能已集成到 XianyuSliderStealth 类中
@@ -749,7 +750,11 @@ class XianyuLive:
         # 消息防抖管理器：用于处理用户连续发送消息的情况
         # {chat_id: {'task': asyncio.Task, 'last_message': dict, 'timer': float}}
         self.message_debounce_tasks = {}  # 存储每个chat_id的防抖任务
-        self.message_debounce_delay = 1  # 防抖延迟时间（秒）：用户停止发送消息1秒后才回复
+        # 本机风控：模拟真人间隔，单条回复随机延迟 8-25 秒
+        # 同一买家连续消息由防抖机制合并为一条，不秒回、不连发
+        self.reply_delay_min = float(os.getenv('REPLY_DELAY_MIN', '8'))
+        self.reply_delay_max = float(os.getenv('REPLY_DELAY_MAX', '25'))
+        self.message_debounce_delay = random.uniform(self.reply_delay_min, self.reply_delay_max)
         self.message_debounce_lock = asyncio.Lock()  # 防抖任务管理的锁
         
         # 消息去重机制：防止同一条消息被处理多次
@@ -1296,18 +1301,18 @@ class XianyuLive:
 
                         # 发送成功通知
                         if len(delivery_contents) > 1:
-                            await self.send_delivery_failure_notification(send_user_name, send_user_id, item_id, f"多数量发货成功，共发送 {len(delivery_contents)} 个卡券", chat_id)
+                            await self.send_delivery_failure_notification(send_user_name, send_user_id, item_id, f"多数量发货成功，共发送 {len(delivery_contents)} 个卡券", chat_id, order_id=order_id)
                         else:
-                            await self.send_delivery_failure_notification(send_user_name, send_user_id, item_id, "发货成功", chat_id)
+                            await self.send_delivery_failure_notification(send_user_name, send_user_id, item_id, "发货成功", chat_id, order_id=order_id)
                     else:
                         logger.warning(f'[{msg_time}] 【自动发货】未找到匹配的发货规则或获取发货内容失败')
                         # 发送自动发货失败通知
-                        await self.send_delivery_failure_notification(send_user_name, send_user_id, item_id, "未找到匹配的发货规则或获取发货内容失败", chat_id)
+                        await self.send_delivery_failure_notification(send_user_name, send_user_id, item_id, "未找到匹配的发货规则或获取发货内容失败", chat_id, order_id=order_id)
 
                 except Exception as e:
                     logger.error(f"自动发货处理异常: {self._safe_str(e)}")
                     # 发送自动发货异常通知
-                    await self.send_delivery_failure_notification(send_user_name, send_user_id, item_id, f"自动发货处理异常: {str(e)}", chat_id)
+                    await self.send_delivery_failure_notification(send_user_name, send_user_id, item_id, f"自动发货处理异常: {str(e)}", chat_id, order_id=order_id)
 
                 logger.info(f'[{msg_time}] 【{self.cookie_id}】订单锁释放: {lock_key}，自动发货处理完成')
 
@@ -4290,10 +4295,24 @@ class XianyuLive:
 
         return False
 
-    async def send_delivery_failure_notification(self, send_user_name: str, send_user_id: str, item_id: str, error_message: str, chat_id: str = None):
+    async def send_delivery_failure_notification(self, send_user_name: str, send_user_id: str, item_id: str, error_message: str, chat_id: str = None, order_id: str = ''):
         """发送自动发货失败通知"""
         try:
             from db_manager import db_manager
+
+            # 实时推送：自动发货成功/失败（失败标红加急，异步不阻塞）
+            try:
+                _ok = ('成功' in error_message) and ('失败' not in error_message)
+                _item = db_manager.get_item_info(self.cookie_id, item_id) if item_id and item_id != '未知商品' else None
+                _title = (_item or {}).get('item_title') or item_id or '未知商品'
+                push_notify.notify(
+                    event='自动发货成功' if _ok else '自动发货失败',
+                    account=self.cookie_id, buyer=send_user_name, buyer_id=send_user_id,
+                    item=_title, order_id=order_id or '', result=error_message,
+                    urgent=not _ok
+                )
+            except Exception as _notify_err:
+                logger.debug(f"【{self.cookie_id}】发货推送触发失败: {self._safe_str(_notify_err)}")
 
             # 获取当前账号的通知配置
             notifications = db_manager.get_account_notifications(self.cookie_id)
@@ -7105,6 +7124,18 @@ class XianyuLive:
             item_id: 商品ID
             msg_time: 消息时间
         """
+        # 实时推送：新买家咨询 / 关键词告警（异步，不阻塞自动回复）
+        try:
+            _item = db_manager.get_item_info(self.cookie_id, item_id) if item_id and item_id != '未知商品' else None
+            _title = (_item or {}).get('item_title') or item_id or '未知商品'
+            push_notify.notify(
+                event='新买家咨询', account=self.cookie_id,
+                buyer=send_user_name, buyer_id=send_user_id,
+                item=_title, summary=send_message or ''
+            )
+        except Exception as _notify_err:
+            logger.debug(f"【{self.cookie_id}】消息推送触发失败: {self._safe_str(_notify_err)}")
+
         # 提取消息ID并检查是否已处理
         message_id = self._extract_message_id(message_data)
         # 如果没有 messageId，使用备用标识（chat_id + send_message + 时间戳）
@@ -7186,12 +7217,15 @@ class XianyuLive:
                 'timer': current_timer
             }
             
+            # 每次调度重新随机取 8-25 秒延迟
+            reply_delay = random.uniform(self.reply_delay_min, self.reply_delay_max)
+
             # 创建新的防抖任务
             async def debounce_task():
                 saved_timer = current_timer  # 保存创建任务时的时间戳
                 try:
                     # 等待防抖延迟时间
-                    await asyncio.sleep(self.message_debounce_delay)
+                    await asyncio.sleep(reply_delay)
                     
                     # 检查是否仍然是最新的消息（防止在等待期间有新消息）
                     async with self.message_debounce_lock:
@@ -7234,7 +7268,7 @@ class XianyuLive:
             
             task = self._create_tracked_task(debounce_task())
             self.message_debounce_tasks[chat_id]['task'] = task
-            logger.warning(f"【{self.cookie_id}】为chat_id {chat_id} 创建防抖任务，延迟 {self.message_debounce_delay} 秒")
+            logger.warning(f"【{self.cookie_id}】为chat_id {chat_id} 创建防抖任务，延迟 {reply_delay:.1f} 秒")
 
     async def _process_chat_message_reply(self, message_data: dict, websocket, send_user_name: str,
                                          send_user_id: str, send_message: str, item_id: str,
@@ -7784,6 +7818,21 @@ class XianyuLive:
             # 【重要】检查是否为自动发货触发消息 - 即使在人工接入暂停期间也要处理
             elif self._is_auto_delivery_trigger(send_message):
                 logger.info(f'[{msg_time}] 【{self.cookie_id}】检测到自动发货触发消息，即使在暂停期间也继续处理: {send_message}')
+                # 实时推送：新订单付款（异步，不阻塞自动发货）
+                try:
+                    import re as _re
+                    _oid = self._extract_order_id(message) or ''
+                    _item = db_manager.get_item_info(self.cookie_id, item_id) if item_id and item_id != '未知商品' else None
+                    _title = (_item or {}).get('item_title') or item_id or '未知商品'
+                    _m = _re.search(r'(?:¥|￥)\s*(\d+(?:\.\d+)?)|(\d+(?:\.\d+)?)\s*元', send_message or '')
+                    _amount = ('¥' + (_m.group(1) or _m.group(2))) if _m else '见订单'
+                    push_notify.notify(
+                        event='新订单付款', account=self.cookie_id,
+                        buyer=send_user_name, buyer_id=send_user_id,
+                        item=_title, order_id=_oid, amount=_amount
+                    )
+                except Exception as _notify_err:
+                    logger.debug(f"【{self.cookie_id}】订单推送触发失败: {self._safe_str(_notify_err)}")
                 # 使用统一的自动发货处理方法
                 await self._handle_auto_delivery(websocket, message, send_user_name, send_user_id,
                                                item_id, chat_id, msg_time)

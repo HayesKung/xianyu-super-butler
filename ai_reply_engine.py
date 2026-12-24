@@ -17,6 +17,7 @@ import requests  # 确保已导入
 import threading
 from typing import List, Dict, Optional
 from loguru import logger
+import httpx
 from openai import OpenAI
 from db_manager import db_manager
 
@@ -70,10 +71,20 @@ class AIReplyEngine:
         
         try:
             logger.info(f"创建新的OpenAI客户端实例 {cookie_id}: base_url={settings['base_url']}, api_key={'***' + settings['api_key'][-4:] if settings['api_key'] else 'None'}")
+            # OpenAI 官方 API 必须经本机 v2ray 代理访问；可用 OPENAI_PROXY 覆盖，设为 none 禁用
+            proxy_url = ''
+            if 'api.openai.com' in settings['base_url']:
+                proxy_url = os.getenv('OPENAI_PROXY', 'http://127.0.0.1:10808').strip()
+                if proxy_url.lower() in ('none', 'off', '0', 'false'):
+                    proxy_url = ''
+            http_client = httpx.Client(proxy=proxy_url, timeout=30.0) if proxy_url else None
             client = OpenAI(
                 api_key=settings['api_key'],
-                base_url=settings['base_url']
+                base_url=settings['base_url'],
+                http_client=http_client
             )
+            if proxy_url:
+                logger.info(f"OpenAI 请求经本机代理: {proxy_url}")
             logger.info(f"为账号 {cookie_id} 创建OpenAI客户端成功，实际base_url: {client.base_url}")
             return client
         except Exception as e:

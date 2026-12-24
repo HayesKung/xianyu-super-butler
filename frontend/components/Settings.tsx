@@ -1,9 +1,9 @@
 import React, { useEffect, useState } from 'react';
-import { getSystemSettings, updateSystemSettings } from '../services/api';
+import { getSystemSettings, updateSystemSettings, getPushConfig, updatePushConfig, testPush } from '../services/api';
 import { SystemSettings } from '../types';
 import {
   Bot, Save, Lock, Sparkles, Mail, Settings as SettingsIcon,
-  Eye, EyeOff, RefreshCw, Database, ToggleLeft, ToggleRight
+  Eye, EyeOff, RefreshCw, Database, ToggleLeft, ToggleRight, Bell, Send
 } from 'lucide-react';
 
 const Settings: React.FC = () => {
@@ -11,13 +11,64 @@ const Settings: React.FC = () => {
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
 
-  // Password visibility states
-  const [showApiKey, setShowApiKey] = useState(false);
+  // API Key 仅在编辑时输入新值，不回显完整 Key
+  const [apiKeyInput, setApiKeyInput] = useState('');
   const [showSmtpPassword, setShowSmtpPassword] = useState(false);
+
+  // 实时推送配置（凭据仅存本机，不回显）
+  const [pushConfig, setPushConfig] = useState<any>(null);
+  const [pushTokenInput, setPushTokenInput] = useState('');
+  const [pushWebhookInput, setPushWebhookInput] = useState('');
+  const [pushChatIdsInput, setPushChatIdsInput] = useState('');
+  const [pushSaving, setPushSaving] = useState(false);
+  const [pushTesting, setPushTesting] = useState(false);
 
   useEffect(() => {
     loadSettings();
+    loadPushConfig();
   }, []);
+
+  const loadPushConfig = () => {
+    getPushConfig().then(cfg => {
+      setPushConfig(cfg);
+      setPushChatIdsInput((cfg.telegram_chat_ids || []).join(', '));
+    }).catch(() => {});
+  };
+
+  const handleSavePush = async () => {
+    if (!pushConfig) return;
+    setPushSaving(true);
+    try {
+      const payload: any = {
+        enabled: pushConfig.enabled,
+        channel: pushConfig.channel,
+        telegram_chat_ids: pushChatIdsInput
+      };
+      if (pushTokenInput.trim()) payload.telegram_bot_token = pushTokenInput.trim();
+      if (pushWebhookInput.trim()) payload.wecom_webhook = pushWebhookInput.trim();
+      await updatePushConfig(payload);
+      setPushTokenInput('');
+      setPushWebhookInput('');
+      alert('推送配置已保存到本机');
+      loadPushConfig();
+    } catch (e) {
+      alert('推送配置保存失败：' + (e as Error).message);
+    } finally {
+      setPushSaving(false);
+    }
+  };
+
+  const handleTestPush = async () => {
+    setPushTesting(true);
+    try {
+      const res: any = await testPush();
+      alert(res?.message || (res?.success ? '测试推送已发送' : '测试推送未发送'));
+    } catch (e) {
+      alert('测试推送失败：' + (e as Error).message);
+    } finally {
+      setPushTesting(false);
+    }
+  };
 
   const loadSettings = () => {
     setLoading(true);
@@ -28,8 +79,15 @@ const Settings: React.FC = () => {
       if(!settings) return;
       setSaving(true);
       try {
-        await updateSystemSettings(settings);
+        const payload: Record<string, any> = { ...settings };
+        delete payload.ai_api_key;
+        delete payload.ai_api_key_configured;
+        const newKey = apiKeyInput.trim();
+        if (newKey) payload.ai_api_key = newKey;
+        await updateSystemSettings(payload);
+        setApiKeyInput('');
         alert('系统配置已保存');
+        loadSettings();
       } catch (e) {
         alert('保存失败：' + (e as Error).message);
       } finally {
@@ -195,7 +253,7 @@ const Settings: React.FC = () => {
                 <label className="block text-sm font-bold text-gray-800">API 地址</label>
                 <input
                   type="text"
-                  value={settings.ai_api_url || 'https://dashscope.aliyuncs.com/compatible-mode/v1'}
+                  value={settings.ai_api_url || 'https://api.openai.com/v1'}
                   onChange={e => setSettings({...settings, ai_api_url: e.target.value})}
                   className="w-full ios-input px-4 py-3 rounded-xl text-sm"
                   placeholder="https://api.openai.com/v1"
@@ -205,31 +263,26 @@ const Settings: React.FC = () => {
 
               <div className="space-y-3">
                 <label className="block text-sm font-bold text-gray-800">API Key</label>
-                <div className="relative">
-                  <input
-                    type={showApiKey ? 'text' : 'password'}
-                    value={settings.ai_api_key || ''}
-                    onChange={e => setSettings({...settings, ai_api_key: e.target.value})}
-                    className="w-full ios-input px-4 py-3 pr-12 rounded-xl font-mono text-sm"
-                    placeholder="sk-..."
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setShowApiKey(!showApiKey)}
-                    className="absolute right-3 top-1/2 -translate-y-1/2 p-2 text-gray-400 hover:text-gray-600 transition-colors"
-                  >
-                    {showApiKey ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                  </button>
-                </div>
+                <input
+                  type="password"
+                  autoComplete="new-password"
+                  value={apiKeyInput}
+                  onChange={e => setApiKeyInput(e.target.value)}
+                  className="w-full ios-input px-4 py-3 rounded-xl font-mono text-sm"
+                  placeholder={settings.ai_api_key_configured ? '已保存，留空不修改；输入新 Key 以替换' : 'sk-...'}
+                />
+                <p className="text-xs text-gray-500">Key 仅存本机数据库，不回显完整内容</p>
               </div>
 
               <div className="space-y-3">
                 <label className="block text-sm font-bold text-gray-800">模型</label>
                 <select
-                  value={settings.ai_model || 'qwen-plus'}
+                  value={settings.ai_model || 'gpt-6-luna'}
                   onChange={e => setSettings({...settings, ai_model: e.target.value})}
                   className="w-full ios-input px-4 py-3 rounded-xl"
                 >
+                  <option value="gpt-6-luna">GPT-6 Luna（推荐）</option>
+                  <option value="gpt-4o-mini">GPT-4o mini</option>
                   <option value="qwen-plus">通义千问 Plus</option>
                   <option value="qwen-turbo">通义千问 Turbo</option>
                   <option value="gpt-3.5-turbo">GPT-3.5 Turbo</option>
@@ -254,6 +307,111 @@ const Settings: React.FC = () => {
                   <li>OpenAI: https://api.openai.com/v1</li>
                 </ul>
               </div>
+            </div>
+          </section>
+
+          {/* 实时消息推送 */}
+          <section className="space-y-4">
+            <h3 className="text-lg font-extrabold text-gray-800 flex items-center gap-2">
+                <div className="p-1.5 rounded-lg bg-gray-100 text-gray-600">
+                    <Bell className="w-4 h-4" />
+                </div>
+                实时消息推送
+            </h3>
+
+            <div className="ios-card rounded-[2rem] p-6 bg-white space-y-5">
+              <div className="flex items-center justify-between p-4 bg-gray-50 rounded-xl">
+                <div>
+                  <div className="font-bold text-gray-900">启用实时推送</div>
+                  <div className="text-xs text-gray-500 mt-1">新买家咨询、新订单、发货结果、退款/投诉等关键词实时通知</div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setPushConfig({ ...pushConfig, enabled: !pushConfig?.enabled })}
+                  className={`w-14 h-8 rounded-full transition-all relative ${
+                    pushConfig?.enabled ? 'bg-[#FFE815]' : 'bg-gray-300'
+                  }`}
+                >
+                  <div className={`w-6 h-6 bg-white rounded-full absolute top-1 transition-all shadow-md ${
+                    pushConfig?.enabled ? 'left-7' : 'left-1'
+                  }`} />
+                </button>
+              </div>
+
+              <div className="space-y-2">
+                <label className="block text-sm font-bold text-gray-800">推送渠道</label>
+                <select
+                  value={pushConfig?.channel || 'telegram'}
+                  onChange={e => setPushConfig({ ...pushConfig, channel: e.target.value })}
+                  className="w-full ios-input px-4 py-3 rounded-xl"
+                >
+                  <option value="telegram">Telegram Bot（优先）</option>
+                  <option value="wecom">企业微信群机器人（备选）</option>
+                </select>
+              </div>
+
+              {(pushConfig?.channel || 'telegram') === 'telegram' && (
+                <>
+                  <div className="space-y-2">
+                    <label className="block text-sm font-bold text-gray-800">Telegram Bot Token</label>
+                    <input
+                      type="password"
+                      autoComplete="new-password"
+                      value={pushTokenInput}
+                      onChange={e => setPushTokenInput(e.target.value)}
+                      className="w-full ios-input px-4 py-3 rounded-xl font-mono text-sm"
+                      placeholder={pushConfig?.telegram_bot_token_configured ? '已保存，留空不修改；输入新 Token 以替换' : '由海哥本机填入，例如 @newinfoxxbot 的 Token'}
+                    />
+                  </div>
+                  <div className="space-y-2">
+                    <label className="block text-sm font-bold text-gray-800">接收 Chat ID（多个用逗号分隔）</label>
+                    <input
+                      type="text"
+                      value={pushChatIdsInput}
+                      onChange={e => setPushChatIdsInput(e.target.value)}
+                      className="w-full ios-input px-4 py-3 rounded-xl text-sm"
+                      placeholder="海哥的 Chat ID, 小m的 Chat ID"
+                    />
+                  </div>
+                </>
+              )}
+
+              {pushConfig?.channel === 'wecom' && (
+                <div className="space-y-2">
+                  <label className="block text-sm font-bold text-gray-800">企业微信群机器人 Webhook</label>
+                  <input
+                    type="password"
+                    autoComplete="new-password"
+                    value={pushWebhookInput}
+                    onChange={e => setPushWebhookInput(e.target.value)}
+                    className="w-full ios-input px-4 py-3 rounded-xl font-mono text-sm"
+                    placeholder={pushConfig?.wecom_webhook_configured ? '已保存，留空不修改；输入新 Webhook 以替换' : 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=...'}
+                  />
+                </div>
+              )}
+
+              <div className="flex gap-3 pt-2">
+                <button
+                  type="button"
+                  disabled={pushSaving || !pushConfig}
+                  onClick={handleSavePush}
+                  className="flex-1 ios-btn-primary px-6 py-3 rounded-xl font-bold flex items-center justify-center gap-2 disabled:opacity-50"
+                >
+                  <Save className="w-4 h-4" />
+                  保存推送配置
+                </button>
+                <button
+                  type="button"
+                  disabled={pushTesting || !pushConfig}
+                  onClick={handleTestPush}
+                  className="flex-1 px-6 py-3 rounded-xl font-bold bg-gray-900 text-white hover:bg-gray-800 flex items-center justify-center gap-2 disabled:opacity-50"
+                >
+                  <Send className="w-4 h-4" />
+                  发送测试推送
+                </button>
+              </div>
+
+              <p className="text-xs text-gray-500">凭据仅存本机 push_config.json（gitignore），日志不记录 Token / Webhook；同买家 5 分钟内消息合并防刷屏。</p>
             </div>
           </section>
         </div>

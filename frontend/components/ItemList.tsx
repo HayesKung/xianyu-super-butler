@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { Item, AccountDetail } from '../types';
-import { getItems, getAccountDetails, syncItemsFromAccount } from '../services/api';
+import { getItems, getAccountDetails, syncItemsFromAccount, updateItem } from '../services/api';
 import { Box, RefreshCw, ShoppingBag, Edit, Trash2, Plus, Save, X, Eye, EyeOff } from 'lucide-react';
 
 const ItemList: React.FC = () => {
@@ -44,6 +44,11 @@ const ItemList: React.FC = () => {
   const handleSaveEdit = async () => {
     if (!selectedItem) return;
     try {
+      const payload: any = {};
+      if (editForm.item_title !== undefined) payload.item_title = editForm.item_title;
+      if (editForm.item_price !== undefined) payload.item_price = editForm.item_price;
+      if (editForm.item_description !== undefined) payload.item_description = editForm.item_description;
+      await updateItem(selectedItem.cookie_id, selectedItem.item_id, payload);
       const updatedItems = items.map(item =>
         item.cookie_id === selectedItem.cookie_id && item.item_id === selectedItem.item_id
           ? { ...item, ...editForm }
@@ -51,6 +56,7 @@ const ItemList: React.FC = () => {
       );
       setItems(updatedItems);
       setShowEditModal(false);
+      alert('商品已保存');
     } catch (error) {
       console.error('更新商品失败:', error);
       alert('更新失败，请重试');
@@ -222,6 +228,68 @@ const ItemList: React.FC = () => {
              </div>
           )}
       </div>
+
+      {showEditModal && selectedItem && (
+        <div className="modal-overlay">
+          <div className="modal-container">
+            <div className="modal-header">
+              <h3 className="text-lg font-extrabold text-gray-800">编辑商品</h3>
+              <button
+                type="button"
+                onClick={() => setShowEditModal(false)}
+                className="p-2 text-gray-400 hover:text-gray-600 transition-colors"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <div className="modal-body space-y-4">
+              <div>
+                <label className="block text-sm font-bold text-gray-700 mb-2">商品标题</label>
+                <input
+                  type="text"
+                  value={editForm.item_title || ''}
+                  onChange={e => setEditForm({ ...editForm, item_title: e.target.value })}
+                  className="w-full ios-input px-4 py-3 rounded-xl"
+                />
+              </div>
+              <div>
+                <label className="block text-sm font-bold text-gray-700 mb-2">价格</label>
+                <input
+                  type="text"
+                  value={editForm.item_price || ''}
+                  onChange={e => setEditForm({ ...editForm, item_price: e.target.value })}
+                  className="w-full ios-input px-4 py-3 rounded-xl"
+                />
+              </div>
+              <div>
+                <label className="block text-sm font-bold text-gray-700 mb-2">商品描述</label>
+                <textarea
+                  value={editForm.item_description || ''}
+                  onChange={e => setEditForm({ ...editForm, item_description: e.target.value })}
+                  className="w-full ios-input px-4 py-3 rounded-xl h-28 resize-none"
+                />
+              </div>
+              <div className="flex gap-3 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setShowEditModal(false)}
+                  className="flex-1 px-6 py-3 rounded-xl font-bold bg-gray-100 text-gray-700 hover:bg-gray-200"
+                >
+                  取消
+                </button>
+                <button
+                  type="button"
+                  onClick={handleSaveEdit}
+                  className="flex-1 ios-btn-primary px-6 py-3 rounded-xl font-bold flex items-center justify-center gap-2"
+                >
+                  <Save className="w-4 h-4" />
+                  保存
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

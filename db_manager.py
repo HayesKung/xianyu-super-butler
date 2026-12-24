@@ -153,9 +153,9 @@ class DBManager:
             CREATE TABLE IF NOT EXISTS ai_reply_settings (
                 cookie_id TEXT PRIMARY KEY,
                 ai_enabled BOOLEAN DEFAULT FALSE,
-                model_name TEXT DEFAULT 'qwen-plus',
+                model_name TEXT DEFAULT 'gpt-6-luna',
                 api_key TEXT,
-                base_url TEXT DEFAULT 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+                base_url TEXT DEFAULT 'https://api.openai.com/v1',
                 max_discount_percent INTEGER DEFAULT 10,
                 max_discount_amount INTEGER DEFAULT 100,
                 max_bargain_rounds INTEGER DEFAULT 3,
@@ -350,6 +350,7 @@ class DBManager:
                 enabled BOOLEAN DEFAULT TRUE,
                 description TEXT,
                 delivery_times INTEGER DEFAULT 0,
+                user_id INTEGER,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 FOREIGN KEY (card_id) REFERENCES cards(id) ON DELETE CASCADE
@@ -689,11 +690,28 @@ class DBManager:
                 self.set_system_setting("db_version", "1.5", "数据库版本号")
                 logger.info("数据库升级到版本1.5完成")
 
+            # 兼容修复：delivery_rules 表补齐 user_id 列（修复发货规则保存报 500）
+            self.upgrade_delivery_rules_user_id(cursor)
+
             # 迁移遗留数据（在所有版本升级完成后执行）
             self.migrate_legacy_data(cursor)
 
         except Exception as e:
             logger.error(f"数据库版本检查或升级失败: {e}")
+            raise
+
+    def upgrade_delivery_rules_user_id(self, cursor):
+        """幂等补齐 delivery_rules.user_id 列，修复发货规则保存/查询报错"""
+        try:
+            cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='delivery_rules'")
+            if not cursor.fetchone():
+                return
+            cols = [r[1] for r in cursor.execute("PRAGMA table_info(delivery_rules)").fetchall()]
+            if 'user_id' not in cols:
+                cursor.execute("ALTER TABLE delivery_rules ADD COLUMN user_id INTEGER")
+                logger.info("delivery_rules 表已补齐 user_id 列")
+        except Exception as e:
+            logger.error(f"升级 delivery_rules 表失败: {e}")
             raise
 
     def is_system_initialized(self) -> bool:
@@ -1767,9 +1785,9 @@ class DBManager:
                 ''', (
                     cookie_id,
                     settings.get('ai_enabled', False),
-                    settings.get('model_name', 'qwen-plus'),
+                    settings.get('model_name', 'gpt-6-luna'),
                     settings.get('api_key', ''),
-                    settings.get('base_url', 'https://dashscope.aliyuncs.com/compatible-mode/v1'),
+                    settings.get('base_url', 'https://api.openai.com/v1'),
                     settings.get('max_discount_percent', 10),
                     settings.get('max_discount_amount', 100),
                     settings.get('max_bargain_rounds', 3),
@@ -1790,8 +1808,8 @@ class DBManager:
         则从系统设置中读取全局AI配置作为默认值
         """
         # 默认值常量，用于判断是否使用系统设置
-        DEFAULT_BASE_URL = 'https://dashscope.aliyuncs.com/compatible-mode/v1'
-        DEFAULT_MODEL = 'qwen-plus'
+        DEFAULT_BASE_URL = 'https://api.openai.com/v1'
+        DEFAULT_MODEL = 'gpt-6-luna'
         
         with self.lock:
             try:
@@ -1847,9 +1865,9 @@ class DBManager:
                 logger.error(f"获取AI回复设置失败: {e}")
                 return {
                     'ai_enabled': False,
-                    'model_name': 'qwen-plus',
+                    'model_name': 'gpt-6-luna',
                     'api_key': '',
-                    'base_url': 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+                    'base_url': 'https://api.openai.com/v1',
                     'max_discount_percent': 10,
                     'max_discount_amount': 100,
                     'max_bargain_rounds': 3,
@@ -4012,26 +4030,32 @@ class DBManager:
             logger.error(f"获取所有商品信息失败: {e}")
             return []
 
-    def update_item_detail(self, cookie_id: str, item_id: str, item_detail: str) -> bool:
-        """更新商品详情（不覆盖商品标题等基本信息）
-
-        Args:
-            cookie_id: Cookie ID
-            item_id: 商品ID
-            item_detail: 商品详情JSON字符串
-
-        Returns:
-            bool: 操作是否成功
-        """
+    def update_item_detail(self, cookie_id: str, item_id: str, item_detail: str = None,
+                           item_title: str = None, item_price: str = None,
+                           item_description: str = None) -> bool:
+        """更新商品详情及可选基本信息（仅更新传入字段）"""
         try:
+            sets = []
+            params = []
+            for col, val in (
+                ('item_detail', item_detail),
+                ('item_title', item_title),
+                ('item_price', item_price),
+                ('item_description', item_description),
+            ):
+                if val is not None:
+                    sets.append(f'{col} = ?')
+                    params.append(val)
+            if not sets:
+                return False
+            sets.append('updated_at = CURRENT_TIMESTAMP')
+            params.extend([cookie_id, item_id])
             with self.lock:
                 cursor = self.conn.cursor()
-                # 只更新item_detail字段，不影响其他字段
-                cursor.execute('''
-                UPDATE item_info SET
-                    item_detail = ?, updated_at = CURRENT_TIMESTAMP
-                WHERE cookie_id = ? AND item_id = ?
-                ''', (item_detail, cookie_id, item_id))
+                cursor.execute(
+                    f"UPDATE item_info SET {', '.join(sets)} WHERE cookie_id = ? AND item_id = ?",
+                    params
+                )
 
                 if cursor.rowcount > 0:
                     self.conn.commit()

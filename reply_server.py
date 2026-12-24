@@ -1256,7 +1256,7 @@ async def send_message_api(request: SendMessageRequest):
 
         # 验证API秘钥
         if not verify_api_key(cleaned_api_key):
-            logger.warning(f"API秘钥验证失败: {cleaned_api_key}")
+            logger.warning("API秘钥验证失败")
             return SendMessageResponse(
                 success=False,
                 message="API秘钥验证失败"
@@ -3025,9 +3025,12 @@ def get_system_settings(_: None = Depends(require_auth)):
     from db_manager import db_manager
     try:
         settings = db_manager.get_all_system_settings()
-        # 移除敏感信息
+        # 移除敏感信息；API Key 仅回传是否已配置，不回显完整 Key
         if 'admin_password_hash' in settings:
             del settings['admin_password_hash']
+        if 'ai_api_key' in settings:
+            settings['ai_api_key_configured'] = bool(settings['ai_api_key'])
+            settings['ai_api_key'] = ''
         return settings
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
@@ -3041,6 +3044,9 @@ def update_system_setting(key: str, setting_data: SystemSettingIn, _: None = Dep
         # 禁止直接修改密码哈希
         if key == 'admin_password_hash':
             raise HTTPException(status_code=400, detail='请使用密码修改接口')
+        # API Key 空值不覆盖已保存的 Key（仅在用户输入新值时更新）
+        if key == 'ai_api_key' and not (setting_data.value or '').strip():
+            return {'msg': 'system setting unchanged (empty api key ignored)'}
 
         success = db_manager.set_system_setting(key, setting_data.value, setting_data.description)
         if success:
@@ -4560,7 +4566,10 @@ def get_item_detail(cookie_id: str, item_id: str, current_user: Dict[str, Any] =
 
 
 class ItemDetailUpdate(BaseModel):
-    item_detail: str
+    item_detail: str = None
+    item_title: Optional[str] = None
+    item_price: Optional[str] = None
+    item_description: Optional[str] = None
 
 
 @app.put("/items/{cookie_id}/{item_id}")
@@ -4580,7 +4589,12 @@ def update_item_detail(
         if cookie_id not in user_cookies:
             raise HTTPException(status_code=403, detail="无权限操作该Cookie")
 
-        success = db_manager.update_item_detail(cookie_id, item_id, update_data.item_detail)
+        success = db_manager.update_item_detail(
+            cookie_id, item_id, update_data.item_detail,
+            item_title=update_data.item_title,
+            item_price=update_data.item_price,
+            item_description=update_data.item_description
+        )
         if success:
             return {"message": "商品详情更新成功"}
         else:
@@ -4625,9 +4639,9 @@ class BatchDeleteRequest(BaseModel):
 
 class AIReplySettings(BaseModel):
     ai_enabled: bool
-    model_name: str = "qwen-plus"
+    model_name: str = "gpt-6-luna"
     api_key: str = ""
-    base_url: str = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+    base_url: str = "https://api.openai.com/v1"
     max_discount_percent: int = 10
     max_discount_amount: int = 100
     max_bargain_rounds: int = 3
@@ -7252,6 +7266,30 @@ async def import_orders(
 # 必须放在所有 API 路由之后，用于处理前端 SPA 的直接访问
 # 这样用户直接访问 /dashboard、/accounts 等前端路由时，会返回 index.html
 # 然后由 React Router 在客户端处理路由
+
+# ------------------------- 实时推送配置 -------------------------
+
+@app.get('/push-config')
+def get_push_config(_: None = Depends(get_current_user)):
+    """获取本机推送配置（凭据脱敏）"""
+    import push_notify
+    return push_notify.public_config()
+
+
+@app.put('/push-config')
+def update_push_config(patch: dict, _: None = Depends(get_current_user)):
+    """更新本机推送配置；空值不覆盖已保存凭据"""
+    import push_notify
+    return push_notify.save_config(patch)
+
+
+@app.post('/push-test')
+async def send_push_test(_: None = Depends(get_current_user)):
+    """发送一条测试推送"""
+    import push_notify
+    ok = await push_notify.send_test()
+    return {'success': ok, 'message': '测试推送已发送' if ok else '测试推送未发送（请检查推送开关与渠道配置）'}
+
 
 # 定义不需要返回前端页面的路径前缀（API 路径）
 API_PREFIXES = ['/api/', '/static/', '/assets', '/health', '/login', '/logout', '/verify', '/change-password', '/change-admin-password']
