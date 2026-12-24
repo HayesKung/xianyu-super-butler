@@ -526,6 +526,8 @@ def get_runtime_logs(lines: int = 200, level: str = 'ALL', current_user: Dict[st
 
 # ==================== 浏览器接管模式：只读规则 & 事件回写 ====================
 BROWSER_EVENT_TYPES = ('咨询', '订单', '定制', '退款', '投诉', '发货', '复盘')
+# 本机只读监听兜底使用的内部事件类型（不出现在客服手填下拉中）
+INTERNAL_EVENT_TYPES = ('unread_alert',)
 PRICE_FLOOR = {
     '作图报价': 29.9,
     '作图底线': 19.9,
@@ -671,16 +673,22 @@ class BrowserEventIn(BaseModel):
 
 
 @app.post('/browser-mode/events')
-def add_browser_mode_event(request: Request, payload: BrowserEventIn, _: None = Depends(get_current_user)):
-    """成员处理完一条消息后的事件回写；仅本机回环来源 + 本机页面令牌允许提交。"""
+def add_browser_mode_event(request: Request, payload: BrowserEventIn, current_user: Dict[str, Any] = Depends(get_current_user_optional)):
+    """成员处理完一条消息后的事件回写；仅本机回环来源 + 本机页面令牌允许提交。
+
+    内部只读监听类型 unread_alert 由本机计划任务提交（无浏览器会话），
+    仍须通过回环与令牌校验；人工事件类型额外要求已登录会话。
+    """
     from db_manager import db_manager
+    if payload.event_type not in INTERNAL_EVENT_TYPES and not current_user:
+        raise HTTPException(status_code=401, detail='未授权访问')
     if not _is_loopback_request(request):
         raise HTTPException(status_code=403, detail='仅本机回环来源允许提交事件')
     expected = _local_event_token()
     provided = request.headers.get('X-Browser-Event-Token', '')
     if not hmac.compare_digest(provided, expected):
         raise HTTPException(status_code=403, detail='事件令牌校验失败')
-    if payload.event_type not in BROWSER_EVENT_TYPES:
+    if payload.event_type not in (BROWSER_EVENT_TYPES + INTERNAL_EVENT_TYPES):
         raise HTTPException(status_code=400, detail=f'事件类型须为：{" / ".join(BROWSER_EVENT_TYPES)}')
     try:
         data = payload.dict()

@@ -1,0 +1,326 @@
+#!/usr/bin/env python3
+"""Read-only local watcher for Xianyu (goofish.com) IM via Chrome DevTools Protocol.
+
+Connects to an already logged-in local Chrome started with --remote-debugging-port=9222
+and a dedicated --user-data-dir. Reads unread badge counts and conversation titles only.
+Never clicks, never sends messages, never reads cookies or tokens from Chrome.
+New unread counts are POSTed to the local butler /browser-mode/events endpoint as
+event_type=unread_alert using the local loopback token file.
+"""
+
+import argparse
+import json
+import msvcrt
+import os
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+
+import requests
+from playwright.sync_api import sync_playwright
+
+ROOT = Path(__file__).resolve().parents[2]
+DATA_DIR = ROOT / 'data'
+STATE_FILE = DATA_DIR / 'watcher_state.json'
+LOCK_FILE = DATA_DIR / 'watcher.lock'
+LOG_FILE = DATA_DIR / 'watcher.log'
+TOKEN_FILE = DATA_DIR / 'browser_event_token.txt'
+
+DEFAULT_CDP = os.getenv('WATCHER_CDP_URL', 'http://127.0.0.1:9222')
+DEFAULT_IM_URL = os.getenv('WATCHER_IM_URL', 'https://www.goofish.com/im')
+BUTLER_EVENTS = os.getenv('WATCHER_BUTLER_URL', 'http://127.0.0.1:8082/browser-mode/events')
+EVENT_TYPE = 'unread_alert'
+MAX_ALERTS_PER_RUN = 20
+
+# Read-only DOM extraction: no DOM mutation, no clicks, no cookie access.
+EXTRACT_JS = r"""
+() => {
+  const clean = (el) => ((el && (el.innerText || el.textContent)) || '').trim();
+  const isBadgeText = (s) => /^([1-9]\d{0,2}|99\+)$/.test(s.replace(/\s+/g, ''));
+  const rows = [];
+  const found = [];
+
+  const all = Array.from(document.querySelectorAll('body *'));
+  for (const el of all) {
+    if (el.children.length > 1) continue;
+    const t = clean(el).replace(/\s+/g, '');
+    if (!isBadgeText(t)) continue;
+    const cls = (typeof el.className === 'string' ? el.className : '') || '';
+    if (/price|yuan|rmb|money|age|year|day|hour|minute|second|count-total/i.test(cls)) continue;
+
+    let row = el.parentElement;
+    let rowCls = '';
+    for (let i = 0; row && i < 7; i++, row = row.parentElement) {
+      rowCls = (typeof row.className === 'string' ? row.className : '') || '';
+      if (/chat|conversation|session|contact|message-item|msg-item|list-item|dialog|im-/i.test(rowCls) || row.tagName === 'LI') break;
+    }
+    if (!row || row === document.body || rows.includes(row)) continue;
+    rows.push(row);
+
+    let nickname = '';
+    const candidates = Array.from(row.querySelectorAll('*'));
+    for (const c of candidates) {
+      if (c === el || c.contains(el)) continue;
+      const cc = (typeof c.className === 'string' ? c.className : '') || '';
+      if (!/name|nick|title|user|peer|contact|account/i.test(cc)) continue;
+      const ct = clean(c).replace(/\s+/g, ' ');
+      if (ct && ct.length <= 40 && !isBadgeText(ct) && !/^\d{1,2}:\d{2}$/.test(ct)) {
+        nickname = ct;
+        break;
+      }
+    }
+    if (!nickname) {
+      const attr = row.getAttribute('title') || row.getAttribute('aria-label') || '';
+      if (attr && attr.length <= 40) nickname = attr.trim();
+    }
+    if (!nickname) {
+      const lines = clean(row).split(/\n+/).map(s => s.trim()).filter(Boolean);
+      for (const ln of lines) {
+        if (isBadgeText(ln) || /^\d{1,2}:\d{2}$/.test(ln) || ln.length > 40) continue;
+        if (/未读|拍下|付款|发货|我：|刚刚|昨天/.test(ln) && ln.length > 20) continue;
+        nickname = ln;
+        break;
+      }
+    }
+    if (!nickname) nickname = '未知会话';
+    const unread = t === '99+' ? 99 : parseInt(t, 10);
+    found.push({ nickname: nickname.slice(0, 60), unread: unread });
+  }
+
+  // Fallback: data-unread or aria-label="N 条未读" containers
+  if (!found.length) {
+    for (const el of all) {
+      const raw = el.getAttribute('data-unread') || '';
+      const aria = el.getAttribute('aria-label') || '';
+      let num = 0;
+      if (/^[1-9]\d{0,2}$/.test(raw.trim())) num = parseInt(raw.trim(), 10);
+      else {
+        const m = aria.match(/(\d+)\s*条?(?:未读|消息)/);
+        if (m) num = parseInt(m[1], 10);
+      }
+      if (!num) continue;
+      let row = el;
+      for (let i = 0; row.parentElement && i < 5; i++) {
+        const rc = (typeof row.className === 'string' ? row.className : '') || '';
+        if (/chat|conversation|session|contact|list-item|dialog|im-/i.test(rc)) break;
+        row = row.parentElement;
+      }
+      if (rows.includes(row)) continue;
+      rows.push(row);
+      const title = row.getAttribute('title') || row.getAttribute('aria-label') ||
+        clean(row).split(/\n+/).map(s => s.trim()).find(s => s && !isBadgeText(s) && s.length <= 40) || '未知会话';
+      found.push({ nickname: title.slice(0, 60), unread: num });
+    }
+  }
+
+  const bodyText = clean(document.body || document.documentElement);
+  const shortText = bodyText.replace(/\s+/g, '');
+  const loginWall = !found.length && (
+    /扫码登录|登录后查看|请登录|手机淘宝扫码/.test(bodyText) ||
+    (shortText.length < 120 && /登录/.test(shortText))
+  );
+  return {
+    conversations: found,
+    title: document.title || '',
+    url: location.href || '',
+    login_wall: loginWall,
+  };
+}
+"""
+
+
+def log(msg: str) -> None:
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    line = f'{datetime.now().strftime("%Y-%m-%d %H:%M:%S")} | watcher | {msg}'
+    with open(LOG_FILE, 'a', encoding='utf-8') as f:
+        f.write(line + '\n')
+    if sys.stdout.isatty() or os.getenv('WATCHER_PRINT') == '1':
+        print(line)
+
+
+def acquire_lock():
+    """Windows file lock to prevent overlapping scheduled runs."""
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(LOCK_FILE), os.O_CREAT | os.O_RDWR)
+    try:
+        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        os.ftruncate(fd, 0)
+        os.write(fd, str(os.getpid()).encode('ascii'))
+        return fd
+    except OSError:
+        os.close(fd)
+        return None
+
+
+def release_lock(fd) -> None:
+    try:
+        os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+    finally:
+        os.close(fd)
+
+
+def load_state() -> dict:
+    if STATE_FILE.is_file():
+        try:
+            data = json.loads(STATE_FILE.read_text(encoding='utf-8'))
+            if isinstance(data.get('last'), dict):
+                return data
+        except Exception:
+            pass
+    return {'last': {}}
+
+
+def save_state(state: dict) -> None:
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = STATE_FILE.with_suffix('.tmp')
+    tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding='utf-8')
+    os.replace(tmp, STATE_FILE)
+
+
+def read_token() -> str:
+    if not TOKEN_FILE.is_file():
+        raise RuntimeError('local event token file missing; open butler event page once first')
+    val = TOKEN_FILE.read_text(encoding='utf-8').strip()
+    if len(val) < 24:
+        raise RuntimeError('local event token invalid')
+    return val
+
+
+def open_im_page(cdp_url: str, im_url: str):
+    """Connect over CDP and obtain a read-only handle to the goofish IM page."""
+    with sync_playwright() as p:
+        browser = p.chromium.connect_over_cdp(cdp_url, timeout=10000)
+        contexts = browser.contexts
+        if not contexts:
+            raise RuntimeError('no browser context found over CDP')
+        ctx = contexts[0]
+        page = None
+        for cand in ctx.pages:
+            if 'goofish.com' in (cand.url or '') or 'xiaohongshu' in (cand.url or ''):
+                page = cand
+                break
+        if page is None:
+            page = ctx.new_page()
+            page.goto(im_url, wait_until='domcontentloaded', timeout=25000)
+            page.wait_for_timeout(2500)
+        elif im_url not in (page.url or ''):
+            # Only navigate to IM home; never click or type anything.
+            page.goto(im_url, wait_until='domcontentloaded', timeout=25000)
+            page.wait_for_timeout(2500)
+        else:
+            # Refresh the read-only view to pick up latest badges.
+            page.reload(wait_until='domcontentloaded', timeout=25000)
+            page.wait_for_timeout(1500)
+        return page.evaluate(EXTRACT_JS)
+
+
+def post_alert(token: str, nickname: str, unread: int) -> bool:
+    payload = {
+        'event_type': EVENT_TYPE,
+        'buyer': nickname or '未知会话',
+        'item': '',
+        'account': 'chrome-cdp-readonly',
+        'action': EVENT_TYPE,
+        'content': f'未读 {unread} 条',
+        'result': f'会话={nickname or "未知会话"}; 未读数={unread}',
+        'note': '本地只读监听兜底；未点击回复、未发送消息',
+        'handled_by': 'watcher',
+        'status': 'pending',
+    }
+    try:
+        r = requests.post(
+            BUTLER_EVENTS,
+            json=payload,
+            headers={'X-Browser-Event-Token': token},
+            timeout=10,
+        )
+        if r.status_code == 200 and (r.json().get('success') or False):
+            log(f'ALERT_SENT nickname={nickname} unread={unread}')
+            return True
+        detail = ''
+        try:
+            detail = str(r.json().get('detail') or '')
+        except Exception:
+            detail = r.text[:100]
+        log(f'ALERT_FAILED status={r.status_code} nickname={nickname} detail={detail[:100]}')
+        return False
+    except Exception as e:
+        log(f'ALERT_ERROR nickname={nickname} err={type(e).__name__}: {str(e)[:120]}')
+        return False
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description='Read-only Xianyu unread watcher over CDP')
+    ap.add_argument('--cdp', default=DEFAULT_CDP, help='Chrome CDP base URL')
+    ap.add_argument('--url', default=DEFAULT_IM_URL, help='Goofish IM URL (read-only)')
+    ap.add_argument('--dry-run', action='store_true', help='Read and log only, do not POST')
+    args = ap.parse_args()
+
+    fd = acquire_lock()
+    if fd is None:
+        log('SKIP another watcher instance is running')
+        return 0
+    try:
+        try:
+            snapshot = open_im_page(args.cdp, args.url)
+        except Exception as e:
+            log(f'CDP_ERROR err={type(e).__name__}: {str(e)[:160]}')
+            return 1
+
+        convs = snapshot.get('conversations') or []
+        # Deduplicate by nickname inside one run, keeping max unread count.
+        merged = {}
+        for c in convs:
+            name = str(c.get('nickname') or '未知会话').strip()[:60] or '未知会话'
+            try:
+                cnt = max(0, min(99, int(c.get('unread') or 0)))
+            except Exception:
+                continue
+            if cnt > 0:
+                merged[name] = max(merged.get(name, 0), cnt)
+
+        if snapshot.get('login_wall'):
+            log('LOGIN_WALL dedicated Chrome profile not logged in to Xianyu; no alert sent')
+            return 0
+        if not merged:
+            log(f'NO_UNREAD conversations=0 url={snapshot.get("url", "")[:80]}')
+            return 0
+
+        state = load_state()
+        last = state.get('last', {})
+        pending = [(name, cnt) for name, cnt in merged.items() if cnt > int(last.get(name, 0) or 0)]
+        pending.sort(key=lambda x: (-x[1], x[0]))
+
+        if not pending:
+            log(f'NO_NEW_UNREAD conversations={len(merged)} total_unread={sum(merged.values())}')
+            return 0
+
+        token = '' if args.dry_run else read_token()
+        sent = 0
+        for name, cnt in pending[:MAX_ALERTS_PER_RUN]:
+            if args.dry_run:
+                log(f'DRY_RUN_ALERT nickname={name} unread={cnt}')
+                sent += 1
+                continue
+            if post_alert(token, name, cnt):
+                last[name] = cnt
+                sent += 1
+            # Failed alerts keep previous state so the next run retries.
+
+        state['last'] = last
+        state['updated_at'] = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+        save_state(state)
+        log(f'RUN_DONE conversations={len(merged)} new={len(pending)} sent={sent} dry_run={args.dry_run}')
+        return 0
+    finally:
+        release_lock(fd)
+
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main())
+    except Exception as exc:
+        log(f'FATAL err={type(exc).__name__}: {str(exc)[:160]}')
+        sys.exit(1)
