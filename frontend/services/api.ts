@@ -247,12 +247,36 @@ export const getRuntimeLogs = async (lines = 200, level = 'ALL'): Promise<{ file
 }
 
 // 浏览器接管模式：只读规则、事件回写与台账
+let browserEventToken: string | null = null;
+
+export const getBrowserEventToken = async (): Promise<string> => {
+    if (browserEventToken) return browserEventToken;
+    const res = await get<{ token: string }>('/browser-mode/event-token');
+    browserEventToken = res?.token || '';
+    return browserEventToken;
+};
+
 export const getBrowserRules = async (): Promise<any> => get('/browser-mode/rules');
-export const getBrowserEvents = async (limit = 100): Promise<{ events: any[] }> => get('/browser-mode/events', { limit });
+export const getBrowserEvents = async (limit = 100, eventType = 'ALL'): Promise<{ events: any[] }> =>
+    get('/browser-mode/events', eventType && eventType !== 'ALL' ? { limit, event_type: eventType } : { limit });
+
 export const addBrowserEvent = async (payload: {
-    buyer: string; action: string; buyer_id?: string; item?: string; item_id?: string;
+    buyer: string; action?: string; event_type?: string; content?: string; result?: string;
+    buyer_id?: string; item?: string; item_id?: string;
     account?: string; note?: string; handled_by?: string; status?: string;
-}): Promise<any> => post('/browser-mode/events', payload);
+}): Promise<any> => {
+    const token = await getBrowserEventToken();
+    try {
+        return await post('/browser-mode/events', payload, { 'X-Browser-Event-Token': token });
+    } catch (e) {
+        if (e instanceof Error && e.message.includes('事件令牌')) {
+            browserEventToken = null;
+            const fresh = await getBrowserEventToken();
+            return post('/browser-mode/events', payload, { 'X-Browser-Event-Token': fresh });
+        }
+        throw e;
+    }
+};
 
 export const syncItemsFromAccount = async (cookieId: string): Promise<any> => {
     return post('/items/get-all-from-account', { cookie_id: cookieId });

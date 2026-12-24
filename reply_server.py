@@ -1,4 +1,4 @@
-from fastapi import FastAPI, HTTPException, Depends, status, UploadFile, File, Form, Body, Query
+from fastapi import FastAPI, HTTPException, Depends, status, UploadFile, File, Form, Body, Query, Request
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import HTMLResponse, RedirectResponse, JSONResponse, StreamingResponse
 from fastapi import Response, Cookie
@@ -8,6 +8,7 @@ from typing import List, Tuple, Optional, Dict, Any
 from pathlib import Path
 from urllib.parse import unquote
 import hashlib
+import hmac
 import secrets
 import time
 import json
@@ -524,6 +525,59 @@ def get_runtime_logs(lines: int = 200, level: str = 'ALL', current_user: Dict[st
 
 
 # ==================== 浏览器接管模式：只读规则 & 事件回写 ====================
+BROWSER_EVENT_TYPES = ('咨询', '订单', '定制', '退款', '投诉', '发货', '复盘')
+PRICE_FLOOR = {
+    '作图报价': 29.9,
+    '作图底线': 19.9,
+    '作图底线说明': '含一次小调整',
+    '小改': 29.9,
+    '新做模板': 59.9,
+    '复杂闭环': 99.9,
+    '数字产品': '标价即底线',
+    'note': '报价前同步小m；预览图带水印+低清，确认报价并改价付款后再发无水印原图',
+}
+SCRIPTS_VERSION = '话术库 v2026.12.24-1（浏览器接管版）'
+
+
+def _local_event_token_path() -> str:
+    return os.path.join(os.path.dirname(__file__), 'data', 'browser_event_token.txt')
+
+
+def _local_event_token() -> str:
+    """本机配置文件生成并读取事件令牌；文件在 data/ 下受 .gitignore 保护，不进聊天与仓库。"""
+    p = _local_event_token_path()
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    if os.path.isfile(p):
+        try:
+            with open(p, 'r', encoding='utf-8') as f:
+                val = f.read().strip()
+            if len(val) >= 24:
+                return val
+        except Exception:
+            pass
+    val = secrets.token_hex(16)
+    with open(p, 'w', encoding='utf-8') as f:
+        f.write(val)
+    try:
+        os.chmod(p, 0o600)
+    except Exception:
+        pass
+    return val
+
+
+def _is_loopback_request(request: Request) -> bool:
+    host = ((request.client.host if request.client else '') or '').lower()
+    return host in ('127.0.0.1', '::1', '::ffff:127.0.0.1', 'localhost')
+
+
+@app.get('/browser-mode/event-token')
+def get_browser_event_token(request: Request, _: Dict[str, Any] = Depends(get_current_user)):
+    """仅本机回环来源可获取事件写入令牌，供后台页面自动携带。"""
+    if not _is_loopback_request(request):
+        raise HTTPException(status_code=403, detail='仅本机回环来源可获取事件令牌')
+    return {'token': _local_event_token()}
+
+
 @app.get('/browser-mode/rules')
 def get_browser_mode_rules(current_user: Dict[str, Any] = Depends(get_current_user)):
     """只读规则与台账；凭据字段（Cookie明文、卡密内容、API Key、Token、Webhook）永不返回。"""
@@ -591,6 +645,9 @@ def get_browser_mode_rules(current_user: Dict[str, Any] = Depends(get_current_us
                 '小改': 29.9, '新做模板': 59.9, '复杂闭环': 99.9,
                 'note': '报价前同步小m；预览图带水印+低清，确认报价并改价付款后再发无水印原图',
             },
+            'price_floor': PRICE_FLOOR,
+            'scripts_version': SCRIPTS_VERSION,
+            'event_types': list(BROWSER_EVENT_TYPES),
             'delivery_policy': '数字产品按管家卡密规则发百度链接；首单人工盯，失败手动补发；实物订单海哥本人发货拍视频填单号',
             'security': '只读接口不返回 Cookie 明文、卡密内容、API Key、Bot Token 或 Webhook',
         }
@@ -600,7 +657,10 @@ def get_browser_mode_rules(current_user: Dict[str, Any] = Depends(get_current_us
 
 class BrowserEventIn(BaseModel):
     buyer: str
-    action: str
+    action: str = ''
+    event_type: str = '咨询'
+    content: str = ''
+    result: str = ''
     buyer_id: str = ''
     item: str = ''
     item_id: str = ''
@@ -611,17 +671,28 @@ class BrowserEventIn(BaseModel):
 
 
 @app.post('/browser-mode/events')
-def add_browser_mode_event(payload: BrowserEventIn, _: None = Depends(get_current_user)):
-    """成员处理完一条消息后的事件回写，写入台账并同步出现在后台日志页。"""
+def add_browser_mode_event(request: Request, payload: BrowserEventIn, _: None = Depends(get_current_user)):
+    """成员处理完一条消息后的事件回写；仅本机回环来源 + 本机页面令牌允许提交。"""
     from db_manager import db_manager
+    if not _is_loopback_request(request):
+        raise HTTPException(status_code=403, detail='仅本机回环来源允许提交事件')
+    expected = _local_event_token()
+    provided = request.headers.get('X-Browser-Event-Token', '')
+    if not hmac.compare_digest(provided, expected):
+        raise HTTPException(status_code=403, detail='事件令牌校验失败')
+    if payload.event_type not in BROWSER_EVENT_TYPES:
+        raise HTTPException(status_code=400, detail=f'事件类型须为：{" / ".join(BROWSER_EVENT_TYPES)}')
     try:
         data = payload.dict()
+        data['action'] = data['action'] or data['event_type']
         row = db_manager.add_browser_event(data)
         if not row:
             raise HTTPException(status_code=500, detail='事件写入失败')
         logger.info(
-            f"[browser_event] 买家={data['buyer']} 商品={data['item'] or '未填写'} "
-            f"动作={data['action']} 处理人={data['handled_by']} 账号={data['account'] or '未填写'}"
+            f"[browser_event] 类型={data['event_type']} 买家={data['buyer']} "
+            f"商品={data['item'] or '未填写'} 动作={data['action']} "
+            f"内容={data['content'] or '-'} 结果={data['result'] or '-'} "
+            f"处理人={data['handled_by']} 账号={data['account'] or '未填写'}"
         )
         return {'success': True, 'event': row}
     except HTTPException:
@@ -631,10 +702,10 @@ def add_browser_mode_event(payload: BrowserEventIn, _: None = Depends(get_curren
 
 
 @app.get('/browser-mode/events')
-def list_browser_mode_events(limit: int = 100, _: None = Depends(get_current_user)):
-    """查询浏览器通道事件台账。"""
+def list_browser_mode_events(limit: int = 100, event_type: str = None, _: None = Depends(get_current_user)):
+    """按时间倒序查询浏览器通道事件台账，可按事件类型筛选。"""
     from db_manager import db_manager
-    return {'events': db_manager.get_browser_events(limit)}
+    return {'events': db_manager.get_browser_events(limit, event_type)}
 
 
 @app.get('/health')

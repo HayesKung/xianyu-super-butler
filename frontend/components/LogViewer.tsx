@@ -210,11 +210,12 @@ const LogViewer: React.FC = () => {
               </span>
             </div>
             <p className="text-xs text-gray-500 mt-2">{rules.security}</p>
-            {rules.pricing_floor && (
+            {rules.scripts_version && <p className="text-xs font-bold text-gray-700 mt-2">话术库版本：{rules.scripts_version}</p>}
+            {rules.price_floor && (
               <div className="mt-4 p-4 bg-yellow-50 rounded-xl text-sm">
-                <div className="font-bold text-gray-900 mb-1">定制报价底线</div>
-                <div>小改 ¥{rules.pricing_floor['小改']} 起 · 新做模板 ¥{rules.pricing_floor['新做模板']} 起 · 复杂闭环 ¥{rules.pricing_floor['复杂闭环']} 起</div>
-                <div className="text-xs text-gray-600 mt-1">{rules.pricing_floor.note}</div>
+                <div className="font-bold text-gray-900 mb-1">报价与底线</div>
+                <div>作图报价 ¥{rules.price_floor['作图报价']} · 底线 ¥{rules.price_floor['作图底线']}（{rules.price_floor['作图底线说明']}） · 小改 ¥{rules.price_floor['小改']} 起 · 新模板 ¥{rules.price_floor['新做模板']} 起 · 复杂 ¥{rules.price_floor['复杂闭环']} 起 · 数字产品标价即底线</div>
+                <div className="text-xs text-gray-600 mt-1">{rules.price_floor.note}</div>
               </div>
             )}
             <p className="text-xs text-gray-500 mt-3">{rules.delivery_policy}</p>

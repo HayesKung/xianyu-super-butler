@@ -7,6 +7,7 @@ type JsonValue = unknown;
 type RequestOptions = {
   params?: QueryParams;
   body?: JsonValue;
+  headers?: Record<string, string>;
 };
 
 const buildQueryString = (params?: QueryParams): string => {
@@ -29,6 +30,7 @@ const request = async <T>(method: RequestMethod, url: string, options: RequestOp
     credentials: 'include',
     headers: {
       ...(options.body === undefined ? {} : { 'Content-Type': 'application/json' }),
+      ...(options.headers || {}),
     },
     body: options.body === undefined ? undefined : JSON.stringify(options.body),
   });
@@ -52,6 +54,6 @@ const request = async <T>(method: RequestMethod, url: string, options: RequestOp
 };
 
 export const get = async <T>(url: string, params?: QueryParams): Promise<T> => request<T>('GET', url, { params });
-export const post = async <T>(url: string, body?: JsonValue): Promise<T> => request<T>('POST', url, { body });
+export const post = async <T>(url: string, body?: JsonValue, headers?: Record<string, string>): Promise<T> => request<T>('POST', url, { body, headers });
 export const put = async <T>(url: string, body?: JsonValue): Promise<T> => request<T>('PUT', url, { body });
 export const del = async <T>(url: string, params?: QueryParams): Promise<T> => request<T>('DELETE', url, { params });

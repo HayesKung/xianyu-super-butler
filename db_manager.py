@@ -495,6 +495,9 @@ class DBManager:
                 note TEXT DEFAULT '',
                 handled_by TEXT DEFAULT '小q',
                 status TEXT DEFAULT 'done',
+                event_type TEXT DEFAULT '咨询',
+                content TEXT DEFAULT '',
+                result TEXT DEFAULT '',
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
             ''')
@@ -709,6 +712,8 @@ class DBManager:
 
             # 兼容修复：delivery_rules 表补齐 user_id 列（修复发货规则保存报 500）
             self.upgrade_delivery_rules_user_id(cursor)
+            # 兼容修复：browser_events 补齐客服事件字段
+            self.upgrade_browser_events_columns(cursor)
 
             # 迁移遗留数据（在所有版本升级完成后执行）
             self.migrate_legacy_data(cursor)
@@ -729,6 +734,25 @@ class DBManager:
                 logger.info("delivery_rules 表已补齐 user_id 列")
         except Exception as e:
             logger.error(f"升级 delivery_rules 表失败: {e}")
+            raise
+
+    def upgrade_browser_events_columns(self, cursor):
+        """幂等补齐 browser_events.event_type/content/result 列（兼容旧库）"""
+        try:
+            cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='browser_events'")
+            if not cursor.fetchone():
+                return
+            cols = [r[1] for r in cursor.execute("PRAGMA table_info(browser_events)").fetchall()]
+            for col, ddl in (
+                ('event_type', "ALTER TABLE browser_events ADD COLUMN event_type TEXT DEFAULT '咨询'"),
+                ('content', "ALTER TABLE browser_events ADD COLUMN content TEXT DEFAULT ''"),
+                ('result', "ALTER TABLE browser_events ADD COLUMN result TEXT DEFAULT ''"),
+            ):
+                if col not in cols:
+                    cursor.execute(ddl)
+                    logger.info(f"browser_events 表已补齐 {col} 列")
+        except Exception as e:
+            logger.error(f"升级 browser_events 表失败: {e}")
             raise
 
     def is_system_initialized(self) -> bool:
@@ -2497,20 +2521,25 @@ class DBManager:
         with self.lock:
             try:
                 cursor = self.conn.cursor()
+                event_type = str(data.get('event_type') or '咨询')
+                action = str(data.get('action') or event_type)
                 cursor.execute('''
                     INSERT INTO browser_events
-                    (account, buyer, buyer_id, item, item_id, action, note, handled_by, status)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    (account, buyer, buyer_id, item, item_id, action, note, handled_by, status, event_type, content, result)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ''', (
                     str(data.get('account') or ''),
                     str(data.get('buyer') or ''),
                     str(data.get('buyer_id') or ''),
                     str(data.get('item') or ''),
                     str(data.get('item_id') or ''),
-                    str(data.get('action') or ''),
+                    action,
                     str(data.get('note') or ''),
                     str(data.get('handled_by') or '小q'),
                     str(data.get('status') or 'done'),
+                    event_type,
+                    str(data.get('content') or ''),
+                    str(data.get('result') or ''),
                 ))
                 self.conn.commit()
                 row_id = cursor.lastrowid
@@ -2523,12 +2552,16 @@ class DBManager:
                 self.conn.rollback()
                 return None
 
-    def get_browser_events(self, limit: int = 100) -> List[Dict[str, Any]]:
-        """按时间倒序读取浏览器通道处理事件。"""
+    def get_browser_events(self, limit: int = 100, event_type: str = None) -> List[Dict[str, Any]]:
+        """按时间倒序读取浏览器通道处理事件，可按事件类型筛选。"""
         with self.lock:
             try:
                 cursor = self.conn.cursor()
-                cursor.execute('SELECT * FROM browser_events ORDER BY id DESC LIMIT ?', (max(1, min(500, int(limit))),))
+                capped = max(1, min(500, int(limit)))
+                if event_type and event_type != 'ALL':
+                    cursor.execute('SELECT * FROM browser_events WHERE event_type = ? ORDER BY id DESC LIMIT ?', (str(event_type), capped))
+                else:
+                    cursor.execute('SELECT * FROM browser_events ORDER BY id DESC LIMIT ?', (capped,))
                 cols = [d[0] for d in cursor.description]
                 return [dict(zip(cols, row)) for row in cursor.fetchall()]
             except Exception as e:
