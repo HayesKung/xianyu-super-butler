@@ -482,6 +482,23 @@ class DBManager:
             )
             ''')
 
+            # 浏览器接管模式事件回写台账
+            cursor.execute('''
+            CREATE TABLE IF NOT EXISTS browser_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                account TEXT DEFAULT '',
+                buyer TEXT NOT NULL,
+                buyer_id TEXT DEFAULT '',
+                item TEXT DEFAULT '',
+                item_id TEXT DEFAULT '',
+                action TEXT NOT NULL,
+                note TEXT DEFAULT '',
+                handled_by TEXT DEFAULT '小q',
+                status TEXT DEFAULT 'done',
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            ''')
+
             # 检查并添加 is_admin 列
             try:
                 self._execute_sql(cursor, "SELECT is_admin FROM users LIMIT 1")
@@ -2469,6 +2486,54 @@ class DBManager:
             except Exception as e:
                 logger.error(f"获取系统设置失败: {e}")
                 return None
+
+    def is_browser_mode(self) -> bool:
+        """浏览器接管模式：开启后管家停用 Token WebSocket，只做规则与台账大脑。"""
+        val = self.get_system_setting('browser_mode')
+        return str(val or '').strip().lower() in ('true', '1', 'yes', 'on')
+
+    def add_browser_event(self, data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """写入浏览器通道处理事件（台账）。"""
+        with self.lock:
+            try:
+                cursor = self.conn.cursor()
+                cursor.execute('''
+                    INSERT INTO browser_events
+                    (account, buyer, buyer_id, item, item_id, action, note, handled_by, status)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ''', (
+                    str(data.get('account') or ''),
+                    str(data.get('buyer') or ''),
+                    str(data.get('buyer_id') or ''),
+                    str(data.get('item') or ''),
+                    str(data.get('item_id') or ''),
+                    str(data.get('action') or ''),
+                    str(data.get('note') or ''),
+                    str(data.get('handled_by') or '小q'),
+                    str(data.get('status') or 'done'),
+                ))
+                self.conn.commit()
+                row_id = cursor.lastrowid
+                cursor.execute('SELECT * FROM browser_events WHERE id = ?', (row_id,))
+                row = cursor.fetchone()
+                cols = [d[0] for d in cursor.description]
+                return dict(zip(cols, row)) if row else None
+            except Exception as e:
+                logger.error(f"写入浏览器事件失败: {e}")
+                self.conn.rollback()
+                return None
+
+    def get_browser_events(self, limit: int = 100) -> List[Dict[str, Any]]:
+        """按时间倒序读取浏览器通道处理事件。"""
+        with self.lock:
+            try:
+                cursor = self.conn.cursor()
+                cursor.execute('SELECT * FROM browser_events ORDER BY id DESC LIMIT ?', (max(1, min(500, int(limit))),))
+                cols = [d[0] for d in cursor.description]
+                return [dict(zip(cols, row)) for row in cursor.fetchall()]
+            except Exception as e:
+                logger.error(f"读取浏览器事件失败: {e}")
+                return []
 
     def set_system_setting(self, key: str, value: str, description: str = None) -> bool:
         """设置系统设置"""

@@ -815,3 +815,6 @@ frontend/coverage/
 
 # 本机推送凭据配置（不要提交）
 push_config.json
+
+# 本地临时诊断脚本与采样结果
+_diag_*

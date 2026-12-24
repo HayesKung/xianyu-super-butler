@@ -246,6 +246,14 @@ export const getRuntimeLogs = async (lines = 200, level = 'ALL'): Promise<{ file
     return get('/logs', { lines, level });
 }
 
+// 浏览器接管模式：只读规则、事件回写与台账
+export const getBrowserRules = async (): Promise<any> => get('/browser-mode/rules');
+export const getBrowserEvents = async (limit = 100): Promise<{ events: any[] }> => get('/browser-mode/events', { limit });
+export const addBrowserEvent = async (payload: {
+    buyer: string; action: string; buyer_id?: string; item?: string; item_id?: string;
+    account?: string; note?: string; handled_by?: string; status?: string;
+}): Promise<any> => post('/browser-mode/events', payload);
+
 export const syncItemsFromAccount = async (cookieId: string): Promise<any> => {
     return post('/items/get-all-from-account', { cookie_id: cookieId });
 }

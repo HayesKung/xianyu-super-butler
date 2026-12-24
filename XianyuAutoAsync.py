@@ -7928,6 +7928,10 @@ class XianyuLive:
     async def main(self):
         """主程序入口"""
         try:
+            from db_manager import db_manager
+            if db_manager.is_browser_mode():
+                logger.info(f"【{self.cookie_id}】浏览器接管模式：停用 Token WebSocket 连接与重连，管家仅提供规则与台账")
+                return
             logger.info(f"【{self.cookie_id}】开始启动XianyuLive主程序...")
             await self.create_session()  # 创建session
             logger.info(f"【{self.cookie_id}】Session创建完成，开始WebSocket连接循环...")

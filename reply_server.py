@@ -462,29 +462,57 @@ if not os.path.exists(uploads_dir):
 # ==================== 运行日志查看（脱敏） ====================
 @app.get('/logs')
 def get_runtime_logs(lines: int = 200, level: str = 'ALL', current_user: Dict[str, Any] = Depends(get_current_user)):
-    """返回当日运行日志尾部，服务端强制脱敏 Cookie / Token / API Key / Webhook。"""
+    """返回当日运行日志尾部（含当前进程活跃日志），服务端强制脱敏 Cookie / Token / API Key / Webhook。"""
     import re, glob
+    from collections import deque
     lines = max(20, min(1000, int(lines or 200)))
     level = (level or 'ALL').upper()
     log_dir = os.path.join(os.path.dirname(__file__), 'logs')
     files = sorted(glob.glob(os.path.join(log_dir, 'xianyu_*.log')), key=os.path.getmtime, reverse=True)
+    # file_log_collector 找不到 xianyu.log/app.log/system.log 时落盘 realtime.log，
+    # 必须把当前进程活跃日志文件纳入，否则日志页读到的是旧进程残留文件。
+    try:
+        active_log = get_file_log_collector().log_file
+        if active_log and os.path.isfile(active_log):
+            files = [active_log] + [p for p in files if os.path.abspath(p) != os.path.abspath(active_log)]
+    except Exception:
+        pass
     if not files:
         return {'file': '', 'lines': 0, 'content': ''}
 
-    with open(files[0], 'r', encoding='utf-8', errors='ignore') as f:
-        raw_lines = f.readlines()
+    seen = set()
+    raw_lines = []
+    for fp in files[:4]:
+        try:
+            with open(fp, 'r', encoding='utf-8', errors='ignore') as f:
+                for line in deque(f, maxlen=max(lines * 3, 600)):
+                    key = line.strip()
+                    if key and key not in seen:
+                        seen.add(key)
+                        raw_lines.append(line)
+        except Exception:
+            continue
 
+    def _ts(line: str) -> str:
+        m = re.match(r'(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3})', line)
+        return m.group(1) if m else ''
+
+    raw_lines.sort(key=_ts)
     if level in ('ERROR', 'WARNING', 'INFO'):
         raw_lines = [l for l in raw_lines if f'| {level}' in l]
 
     tail = raw_lines[-lines:]
 
     def _redact(text: str) -> str:
-        text = re.sub(r'(cookie2|XSRF-TOKEN|_m_h5_tk|_m_h5_tk_enc|sgcookie|unb|cna|t)=[^;\s]+', r'\1=<masked>', text)
-        text = re.sub(r'sk-[A-Za-z0-9_-]{16,}', 'sk-<masked>', text)
+        # Cookie / Token / 凭据片段统一脱敏（含历史日志中的明文片段）
+        text = re.sub(
+            r'(?i)\b(cookie2|XSRF-TOKEN|_m_h5_tk|_m_h5_tk_enc|sgcookie|unb|cna|_samesite_flag_|x5sec|x5sec_s|session|session_id|api_key|bot_token|webhook)\s*[:=]\s*[^;,\s\]\}\'"]+',
+            r'\1=<masked>', text)
+        text = re.sub(r'(?i)(token\s*[:=]\s*)[0-9a-fA-F]{12,}', r'\1<masked>', text)
+        text = re.sub(r'(?i)(Bearer\s+)[A-Za-z0-9._-]{12,}', r'\1<masked>', text)
+        text = re.sub(r'sk-[A-Za-z0-9_-]{8,}', 'sk-<masked>', text)
         text = re.sub(r'bot\d{6,}:[A-Za-z0-9_-]+', 'bot<masked>', text)
-        text = re.sub(r'(key=)[A-Za-z0-9-]{16,}', r'\1<masked>', text)
-        text = re.sub(r'(api_key=)[^,\s]+', r'\1<masked>', text)
+        text = re.sub(r'(?i)(key=)[A-Za-z0-9-]{8,}', r'\1<masked>', text)
         text = re.sub(r'<cookie masked len=\d+>', '<cookie masked>', text)
         return text
 
@@ -493,6 +521,120 @@ def get_runtime_logs(lines: int = 200, level: str = 'ALL', current_user: Dict[st
         'lines': len(tail),
         'content': ''.join(_redact(l) for l in tail),
     }
+
+
+# ==================== 浏览器接管模式：只读规则 & 事件回写 ====================
+@app.get('/browser-mode/rules')
+def get_browser_mode_rules(current_user: Dict[str, Any] = Depends(get_current_user)):
+    """只读规则与台账；凭据字段（Cookie明文、卡密内容、API Key、Token、Webhook）永不返回。"""
+    from db_manager import db_manager
+    try:
+        user_id = current_user['user_id']
+        cookies = db_manager.get_all_cookies(user_id)
+        cookie_ids = list(cookies.keys())
+        placeholders = ','.join('?' for _ in cookie_ids) if cookie_ids else "''"
+
+        conn = db_manager.conn
+        cur = conn.cursor()
+
+        # 商品（不含任何凭据）
+        items = []
+        if cookie_ids:
+            cur.execute(f"SELECT cookie_id, item_id, item_title, item_price, item_description, is_multi_spec, multi_quantity_delivery FROM item_info WHERE cookie_id IN ({placeholders})", tuple(cookie_ids))
+            items = [dict(zip([d[0] for d in cur.description], r)) for r in cur.fetchall()]
+
+        # 卡密仅元数据，绝不返回 text_content / data_content / image_url / api_config
+        cur.execute("SELECT id, name, type, description, enabled, delay_seconds, is_multi_spec, spec_name, spec_value FROM cards WHERE user_id = ? ORDER BY id", (user_id,))
+        cards = [dict(zip([d[0] for d in cur.description], r)) for r in cur.fetchall()]
+        card_names = {c['id']: c['name'] for c in cards}
+
+        # 关键词发货规则
+        cur.execute("SELECT id, keyword, card_id, delivery_count, enabled, description, delivery_times FROM delivery_rules WHERE user_id = ? ORDER BY id", (user_id,))
+        delivery_rules = [dict(zip([d[0] for d in cur.description], r)) for r in cur.fetchall()]
+        for r in delivery_rules:
+            r['card_name'] = card_names.get(r.get('card_id'), '')
+
+        # 关键词回复规则 / 默认回复 / 商品专属回复 / AI 提示词
+        reply_rules, default_replies, item_replays, ai_prompts = [], [], [], []
+        if cookie_ids:
+            cur.execute(f"SELECT cookie_id, keyword, reply, item_id, type FROM keywords WHERE cookie_id IN ({placeholders})", tuple(cookie_ids))
+            reply_rules = [dict(zip([d[0] for d in cur.description], r)) for r in cur.fetchall()]
+            cur.execute(f"SELECT cookie_id, enabled, reply_content, reply_once FROM default_replies WHERE cookie_id IN ({placeholders})", tuple(cookie_ids))
+            default_replies = [dict(zip([d[0] for d in cur.description], r)) for r in cur.fetchall()]
+            cur.execute(f"SELECT cookie_id, item_id, reply_content FROM item_replay WHERE cookie_id IN ({placeholders})", tuple(cookie_ids))
+            item_replays = [dict(zip([d[0] for d in cur.description], r)) for r in cur.fetchall()]
+            cur.execute(f"SELECT cookie_id, ai_enabled, custom_prompts, model_name, base_url, max_discount_percent, max_discount_amount, max_bargain_rounds, api_key FROM ai_reply_settings WHERE cookie_id IN ({placeholders})", tuple(cookie_ids))
+            for r in cur.fetchall():
+                row = dict(zip([d[0] for d in cur.description], r))
+                row['api_key_configured'] = bool(row.pop('api_key', ''))
+                ai_prompts.append(row)
+
+        accounts = [{
+            'id': cid,
+            'remark': db_manager.get_cookie_details(cid).get('remark', '') if db_manager.get_cookie_details(cid) else '',
+            'enabled': bool(db_manager.get_auto_confirm(cid)),
+            'cookie_length': len(val or ''),
+            'cookie_fields': len([p for p in (val or '').split(';') if '=' in p]),
+        } for cid, val in cookies.items()]
+
+        return {
+            'browser_mode': db_manager.is_browser_mode(),
+            'accounts': accounts,
+            'items': items,
+            'cards': cards,
+            'delivery_rules': delivery_rules,
+            'reply_rules': reply_rules,
+            'default_replies': default_replies,
+            'item_replays': item_replays,
+            'ai_prompts': ai_prompts,
+            'pricing_floor': {
+                '小改': 29.9, '新做模板': 59.9, '复杂闭环': 99.9,
+                'note': '报价前同步小m；预览图带水印+低清，确认报价并改价付款后再发无水印原图',
+            },
+            'delivery_policy': '数字产品按管家卡密规则发百度链接；首单人工盯，失败手动补发；实物订单海哥本人发货拍视频填单号',
+            'security': '只读接口不返回 Cookie 明文、卡密内容、API Key、Bot Token 或 Webhook',
+        }
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+class BrowserEventIn(BaseModel):
+    buyer: str
+    action: str
+    buyer_id: str = ''
+    item: str = ''
+    item_id: str = ''
+    account: str = ''
+    note: str = ''
+    handled_by: str = '小q'
+    status: str = 'done'
+
+
+@app.post('/browser-mode/events')
+def add_browser_mode_event(payload: BrowserEventIn, _: None = Depends(get_current_user)):
+    """成员处理完一条消息后的事件回写，写入台账并同步出现在后台日志页。"""
+    from db_manager import db_manager
+    try:
+        data = payload.dict()
+        row = db_manager.add_browser_event(data)
+        if not row:
+            raise HTTPException(status_code=500, detail='事件写入失败')
+        logger.info(
+            f"[browser_event] 买家={data['buyer']} 商品={data['item'] or '未填写'} "
+            f"动作={data['action']} 处理人={data['handled_by']} 账号={data['account'] or '未填写'}"
+        )
+        return {'success': True, 'event': row}
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get('/browser-mode/events')
+def list_browser_mode_events(limit: int = 100, _: None = Depends(get_current_user)):
+    """查询浏览器通道事件台账。"""
+    from db_manager import db_manager
+    return {'events': db_manager.get_browser_events(limit)}
 
 
 @app.get('/health')

@@ -59,6 +59,11 @@ class CookieManager:
     # ------------------------ 内部协程 ------------------------
     async def _run_xianyu(self, cookie_id: str, cookie_value: str, user_id: int = None):
         """在事件循环中启动 XianyuLive.main"""
+        from db_manager import db_manager
+        if db_manager.is_browser_mode():
+            logger.info(f"【{cookie_id}】浏览器接管模式：不启动 Token WebSocket 任务，消息由本地浏览器通道处理")
+            return
+
         logger.info(f"【{cookie_id}】_run_xianyu方法开始执行...")
 
         try:

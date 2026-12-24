@@ -122,6 +122,29 @@ const Settings: React.FC = () => {
         </button>
       </div>
 
+      {/* 浏览器接管模式（定版架构：停用 Token WebSocket，管家仅做规则与台账） */}
+      <section className="ios-card rounded-[2rem] p-6 bg-white">
+        <div className="flex items-center justify-between gap-4 p-4 bg-yellow-50 rounded-xl">
+          <div>
+            <div className="font-bold text-gray-900">浏览器接管模式</div>
+            <div className="text-xs text-gray-500 mt-1">
+              开启后停用 Token WebSocket 连接与重连，管家仅提供规则/台账；消息由本地已登录 Chrome 与专职成员处理。
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => setSettings({ ...settings, browser_mode: String(settings.browser_mode) === 'true' ? 'false' : 'true' })}
+            className={`w-14 h-8 rounded-full transition-all relative flex-shrink-0 ${
+              String(settings.browser_mode) === 'true' ? 'bg-[#FFE815]' : 'bg-gray-300'
+            }`}
+          >
+            <div className={`w-6 h-6 bg-white rounded-full absolute top-1 transition-all shadow-md ${
+              String(settings.browser_mode) === 'true' ? 'left-7' : 'left-1'
+            }`} />
+          </button>
+        </div>
+      </section>
+
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-8">
         {/* Left Column */}
         <div className="space-y-8">
