@@ -6,3 +6,4 @@ $procs = @(Get-CimInstance Win32_Process -Filter "Name='python.exe' OR Name='pyt
 if ($procs.Count -eq 0) {
     & (Join-Path $root 'start_bg.ps1')
 }
+exit 0
