@@ -42,6 +42,34 @@ EXTRACT_JS = r"""
   const found = [];
 
   const all = Array.from(document.querySelectorAll('body *'));
+
+  // Primary pass: real goofish.com conversation rows with Ant Design badges / red dots.
+  const convRows = Array.from(document.querySelectorAll('[class*="conversation-item"]'));
+  for (const row of convRows) {
+    const badgeEls = Array.from(row.querySelectorAll(
+      '[class*="ant-badge-count"], [class*="scroll-number"], [class*="unread-badge"], [class*="ant-badge-dot"]'
+    ));
+    let unread = 0;
+    for (const b of badgeEls) {
+      const bt = clean(b).replace(/\s+/g, '');
+      const bc = (typeof b.className === 'string' ? b.className : '') || '';
+      if (isBadgeText(bt)) {
+        unread = Math.max(unread, bt === '99+' ? 99 : parseInt(bt, 10));
+      } else if (!bt && /unread|dot|count/i.test(bc) && (b.offsetParent !== null || b.getBoundingClientRect().width > 0)) {
+        unread = Math.max(unread, 1);
+      }
+    }
+    if (!unread) continue;
+    let nickname = '';
+    const nameEl = row.querySelector('div[style*="font-weight: 500"], [class*="nickname"], [class*="name"]');
+    if (nameEl) nickname = clean(nameEl).split(/\n+/)[0].trim();
+    if (!nickname || nickname.length > 40) {
+      nickname = clean(row).split(/\n+/).map(s => s.trim()).find(s => s && !isBadgeText(s) && !/^\d{1,2}:\d{2}/.test(s)) || '未知会话';
+    }
+    found.push({ nickname: nickname.slice(0, 60), unread: unread });
+    rows.push(row);
+  }
+
   for (const el of all) {
     if (el.children.length > 1) continue;
     const t = clean(el).replace(/\s+/g, '');
@@ -84,6 +112,7 @@ EXTRACT_JS = r"""
       }
     }
     if (!nickname) nickname = '未知会话';
+    if (found.some(x => x.nickname === nickname)) continue;
     const unread = t === '99+' ? 99 : parseInt(t, 10);
     found.push({ nickname: nickname.slice(0, 60), unread: unread });
   }

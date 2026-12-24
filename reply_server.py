@@ -673,7 +673,7 @@ class BrowserEventIn(BaseModel):
 
 
 @app.post('/browser-mode/events')
-def add_browser_mode_event(request: Request, payload: BrowserEventIn, current_user: Dict[str, Any] = Depends(get_current_user_optional)):
+async def add_browser_mode_event(request: Request, payload: BrowserEventIn, current_user: Dict[str, Any] = Depends(get_current_user_optional)):
     """成员处理完一条消息后的事件回写；仅本机回环来源 + 本机页面令牌允许提交。
 
     内部只读监听类型 unread_alert 由本机计划任务提交（无浏览器会话），
@@ -702,6 +702,17 @@ def add_browser_mode_event(request: Request, payload: BrowserEventIn, current_us
             f"内容={data['content'] or '-'} 结果={data['result'] or '-'} "
             f"处理人={data['handled_by']} 账号={data['account'] or '未填写'}"
         )
+        if data['event_type'] == 'unread_alert':
+            # 唤醒链：未读提醒立即经现有 Telegram 通道发群消息，唤醒客服侧
+            import push_notify
+            push_notify.notify(
+                '闲鱼未读提醒',
+                account=data.get('account') or '',
+                buyer=data['buyer'],
+                summary=data.get('content') or '见会话',
+                result=data.get('result') or '',
+                urgent=False,
+            )
         return {'success': True, 'event': row}
     except HTTPException:
         raise

@@ -131,6 +131,14 @@ def _format(event: str, data: Dict[str, Any], urgent: bool = False) -> str:
             f'消息：{str(data.get("summary") or "")[:50]}',
         ]
         lines.append('请立即人工介入处理！')
+    elif event == '闲鱼未读提醒':
+        cnt = str(data.get('summary') or '见会话').replace('未读 ', '', 1)[:60]
+        return '\n'.join([
+            '闲鱼未读提醒',
+            f'会话标题：{data.get("buyer") or "未知会话"}',
+            f'未读数：{cnt}',
+            f'时间：{stamp}',
+        ])
     elif event == '测试推送':
         lines.append('这是一条测试通知，收到即表示推送链路正常。')
     else:
@@ -216,7 +224,12 @@ def _spawn(text: str, event: str, urgent: bool = False) -> None:
         loop = asyncio.get_running_loop()
         loop.create_task(_deliver(text, event, urgent))
     except RuntimeError:
-        logger.warning(f'[push] result=skipped event={event} reason=no_event_loop')
+        # 同步调用方（无事件循环）用后台守护线程投递，避免静默跳过推送
+        import threading
+        threading.Thread(
+            target=lambda: asyncio.run(_deliver(text, event, urgent)),
+            daemon=True,
+        ).start()
 
 
 async def send_test() -> bool:
@@ -299,6 +312,12 @@ def notify(event: str, *, account: str = '', buyer: str = '', buyer_id: str = ''
         'item': item, 'summary': summary, 'order_id': order_id,
         'amount': amount, 'result': result,
     }
+    if event == '闲鱼未读提醒':
+        # 本机 watcher 已按会话去重，直达群聊唤醒客服，不参与合并窗口
+        text = _format(event, data, urgent=urgent)
+        _spawn(text, event, urgent=urgent)
+        return
+
     hit = [kw for kw in ALERT_KEYWORDS if kw in summary]
     if hit:
         # 关键词命中实时加急推送，不受合并窗口抑制
