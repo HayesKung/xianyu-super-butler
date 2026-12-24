@@ -148,6 +148,15 @@ def cfg_channel() -> str:
     return load_config().get('channel', 'telegram')
 
 
+def telegram_proxy() -> Optional[str]:
+    """Telegram 必须经本机 v2ray 代理出网；默认 http://127.0.0.1:10808。"""
+    cfg = load_config()
+    proxy = (cfg.get('proxy') or '').strip() or os.getenv('TELEGRAM_PROXY', 'http://127.0.0.1:10808').strip()
+    if proxy.lower() in ('none', 'off', '0', 'false'):
+        return None
+    return proxy or None
+
+
 async def _send_telegram(text: str) -> None:
     import aiohttp
     cfg = load_config()
@@ -156,7 +165,7 @@ async def _send_telegram(text: str) -> None:
     if not token or not chat_ids:
         logger.warning('[push] telegram config missing')
         return
-    proxy = (cfg.get('proxy') or '').strip() or None
+    proxy = telegram_proxy()
     url = f'https://api.telegram.org/bot{token}/sendMessage'
     async with aiohttp.ClientSession(trust_env=False) as session:
         for cid in chat_ids:
@@ -167,6 +176,7 @@ async def _send_telegram(text: str) -> None:
 
 
 async def _send_wecom(text: str) -> None:
+    # 企业微信为国内接口，直连即可，不走 v2ray 代理
     import aiohttp
     cfg = load_config()
     webhook = cfg.get('wecom_webhook', '')

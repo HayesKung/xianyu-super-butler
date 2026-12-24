@@ -20,6 +20,7 @@ const Settings: React.FC = () => {
   const [pushTokenInput, setPushTokenInput] = useState('');
   const [pushWebhookInput, setPushWebhookInput] = useState('');
   const [pushChatIdsInput, setPushChatIdsInput] = useState('');
+  const [pushProxyInput, setPushProxyInput] = useState('http://127.0.0.1:10808');
   const [pushSaving, setPushSaving] = useState(false);
   const [pushTesting, setPushTesting] = useState(false);
 
@@ -32,6 +33,7 @@ const Settings: React.FC = () => {
     getPushConfig().then(cfg => {
       setPushConfig(cfg);
       setPushChatIdsInput((cfg.telegram_chat_ids || []).join(', '));
+      setPushProxyInput(cfg.proxy || 'http://127.0.0.1:10808');
     }).catch(() => {});
   };
 
@@ -42,7 +44,8 @@ const Settings: React.FC = () => {
       const payload: any = {
         enabled: pushConfig.enabled,
         channel: pushConfig.channel,
-        telegram_chat_ids: pushChatIdsInput
+        telegram_chat_ids: pushChatIdsInput,
+        proxy: pushProxyInput.trim() || 'http://127.0.0.1:10808'
       };
       if (pushTokenInput.trim()) payload.telegram_bot_token = pushTokenInput.trim();
       if (pushWebhookInput.trim()) payload.wecom_webhook = pushWebhookInput.trim();
@@ -372,6 +375,17 @@ const Settings: React.FC = () => {
                       className="w-full ios-input px-4 py-3 rounded-xl text-sm"
                       placeholder="海哥的 Chat ID, 小m的 Chat ID"
                     />
+                  </div>
+                  <div className="space-y-2">
+                    <label className="block text-sm font-bold text-gray-800">Telegram 代理（本机 v2ray）</label>
+                    <input
+                      type="text"
+                      value={pushProxyInput}
+                      onChange={e => setPushProxyInput(e.target.value)}
+                      className="w-full ios-input px-4 py-3 rounded-xl font-mono text-sm"
+                      placeholder="http://127.0.0.1:10808"
+                    />
+                    <p className="text-xs text-gray-500">Telegram 请求强制经此代理出网，默认本机 v2ray 10808；企业微信走直连。</p>
                   </div>
                 </>
               )}
