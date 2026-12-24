@@ -1842,7 +1842,7 @@ class XianyuLive:
                         # 记录成功更新到日志文件，包含x5相关的cookie信息
                         x5sec_cookies_str = "; ".join([f"{k}={v}" for k, v in x5sec_cookies.items()]) if x5sec_cookies else "无"
                         log_captcha_event(self.cookie_id, "滑块验证成功并自动更新数据库", True,
-                            f"cookies长度: {len(cookies_str)}, 新增{new_cookie_count}个x5, 更新{updated_cookie_count}个x5, 总计{len(updated_cookies)}个cookie项, x5 cookies: {x5sec_cookies_str}")
+                            f"cookies长度: {len(cookies_str)}, 新增{new_cookie_count}个x5, 更新{updated_cookie_count}个x5, 总计{len(updated_cookies)}个cookie项, x5 cookies: <masked>")
 
                         # 发送成功通知
                         await self.send_token_refresh_notification(
@@ -1860,7 +1860,7 @@ class XianyuLive:
                         # 记录更新失败到日志文件，包含获取到的x5 cookies
                         x5sec_cookies_str = "; ".join([f"{k}={v}" for k, v in x5sec_cookies.items()]) if x5sec_cookies else "无"
                         log_captcha_event(self.cookie_id, "滑块验证成功但数据库更新失败", False,
-                            f"更新异常: {self._safe_str(update_e)[:100]}, 获取到的x5 cookies: {x5sec_cookies_str}")
+                            f"更新异常: {self._safe_str(update_e)[:100]}, 获取到的x5 cookies: <masked>")
 
                         # 发送更新失败通知
                         await self.send_token_refresh_notification(
@@ -2186,7 +2186,7 @@ class XianyuLive:
             
             if result:
                 logger.info(f"【{self.cookie_id}】密码登录成功，获取到Cookie")
-                logger.info(f"【{self.cookie_id}】Cookie内容: {result}")
+                logger.info(f"【{self.cookie_id}】Cookie内容: <masked len={len(str(result))}>")
                 
                 # 打印密码登录获取的Cookie字段详情
                 logger.info(f"【{self.cookie_id}】========== 密码登录Cookie字段详情 ==========")
@@ -2211,7 +2211,7 @@ class XianyuLive:
                 
                 # 将cookie字典转换为字符串格式
                 new_cookies_str = '; '.join([f"{k}={v}" for k, v in result.items()])
-                logger.info(f"【{self.cookie_id}】Cookie字符串格式: {new_cookies_str[:200]}..." if len(new_cookies_str) > 200 else f"【{self.cookie_id}】Cookie字符串格式: {new_cookies_str}")
+                logger.info(f"【{self.cookie_id}】Cookie字符串长度: {len(new_cookies_str)} (内容已脱敏)")
                 
                 # 记录密码登录时间，防止重复登录
                 XianyuLive._last_password_login_time[self.cookie_id] = time.time()
@@ -5886,10 +5886,10 @@ class XianyuLive:
             await context.add_cookies(cookies)
             logger.info(f"【{target_cookie_id}】已设置 {len(cookies)} 个扫码Cookie到浏览器")
 
-            # 打印设置的扫码Cookie详情
-            logger.info(f"【{target_cookie_id}】=== 设置到浏览器的扫码Cookie ===")
+            # 仅记录Cookie字段名与长度，禁止输出明文（红线）
+            logger.info(f"【{target_cookie_id}】=== 设置到浏览器的扫码Cookie字段 ===")
             for i, cookie in enumerate(cookies, 1):
-                logger.info(f"【{target_cookie_id}】{i:2d}. {cookie['name']}: {cookie['value'][:50]}{'...' if len(cookie['value']) > 50 else ''}")
+                logger.info(f"【{target_cookie_id}】{i:2d}. {cookie['name']}: <masked len={len(cookie['value'])}>")
 
             # 创建页面
             page = await context.new_page()
@@ -5958,10 +5958,7 @@ class XianyuLive:
             logger.info(f"【{target_cookie_id}】Cookie字段数: {len(real_cookies_dict)}")
             logger.info(f"【{target_cookie_id}】Cookie字段列表:")
             for i, (key, value) in enumerate(real_cookies_dict.items(), 1):
-                if len(str(value)) > 50:
-                    logger.info(f"【{target_cookie_id}】  {i:2d}. {key}: {str(value)[:30]}...{str(value)[-20:]} (长度: {len(str(value))})")
-                else:
-                    logger.info(f"【{target_cookie_id}】  {i:2d}. {key}: {value}")
+                logger.info(f"【{target_cookie_id}】  {i:2d}. {key}: <masked len={len(str(value))}>")
             
             # 检查关键字段
             important_keys = ['unb', '_m_h5_tk', '_m_h5_tk_enc', 'cookie2', 't', 'sgcookie', 'cna']
@@ -5974,21 +5971,15 @@ class XianyuLive:
                     logger.info(f"【{target_cookie_id}】  ❌ {key}: 缺失")
             logger.info(f"【{target_cookie_id}】==========================================")
 
-            # 打印完整的真实Cookie内容
-            logger.info(f"【{target_cookie_id}】=== 完整真实Cookie内容 ===")
+            # 只记录真实Cookie长度，禁止输出明文（红线）
+            logger.info(f"【{target_cookie_id}】=== 真实Cookie落库摘要 ===")
             logger.info(f"【{target_cookie_id}】Cookie字符串长度: {len(real_cookies_str)}")
-            logger.info(f"【{target_cookie_id}】Cookie完整内容:")
-            logger.info(f"【{target_cookie_id}】{real_cookies_str}")
+            logger.info(f"【{target_cookie_id}】Cookie内容: <masked>")
 
-            # 打印所有Cookie字段的详细信息
-            logger.info(f"【{target_cookie_id}】=== Cookie字段详细信息 ===")
+            # 只记录Cookie字段长度，禁止输出明文（红线）
+            logger.info(f"【{target_cookie_id}】=== Cookie字段长度摘要 ===")
             for i, (name, value) in enumerate(real_cookies_dict.items(), 1):
-                # 对于长值，显示前后部分
-                if len(value) > 50:
-                    display_value = f"{value[:20]}...{value[-20:]}"
-                else:
-                    display_value = value
-                logger.info(f"【{target_cookie_id}】{i:2d}. {name}: {display_value}")
+                logger.info(f"【{target_cookie_id}】{i:2d}. {name}: <masked len={len(value)}>")
 
             # 打印原始扫码Cookie对比
             logger.info(f"【{target_cookie_id}】=== 扫码Cookie对比 ===")
@@ -6027,16 +6018,14 @@ class XianyuLive:
                     # 标记是否发生了变化
                     change_mark = " [已变化]" if cookie_name in changed_cookies else " [新增]" if cookie_name in new_cookies else " [无变化]"
 
-                    # 显示完整的cookie值
+                    # 只记录长度与变化状态，禁止输出明文（红线）
                     logger.info(f"【{target_cookie_id}】{cookie_name}{change_mark}:")
-                    logger.info(f"【{target_cookie_id}】  值: {cookie_value}")
                     logger.info(f"【{target_cookie_id}】  长度: {len(cookie_value)}")
 
-                    # 如果有对应的扫码cookie值，显示对比
+                    # 如果有对应的扫码cookie值，只对比长度
                     if cookie_name in qr_cookies_dict:
                         old_value = qr_cookies_dict[cookie_name]
                         if old_value != cookie_value:
-                            logger.info(f"【{target_cookie_id}】  原值: {old_value}")
                             logger.info(f"【{target_cookie_id}】  原长度: {len(old_value)}")
                     logger.info(f"【{target_cookie_id}】  ---")
                 else:
@@ -6332,7 +6321,7 @@ class XianyuLive:
             real_cookies_str = '; '.join([f"{k}={v}" for k, v in real_cookies_dict.items()])
 
             logger.info(f"【{self.cookie_id}】真实Cookie已获取，包含 {len(real_cookies_dict)} 个字段")
-            logger.info(f"【{self.cookie_id}】真实Cookie: {real_cookies_str}")
+            logger.info(f"【{self.cookie_id}】真实Cookie: <masked len={len(real_cookies_str)}>")
             # 检查关键字段
             important_keys = ['unb', '_m_h5_tk', '_m_h5_tk_enc', 'cookie2', 't', 'sgcookie', 'cna']
             logger.info(f"【{self.cookie_id}】关键字段检查:")
@@ -6673,8 +6662,8 @@ class XianyuLive:
             if not changed_cookies and not new_cookies:
                 logger.info(f"【{self.cookie_id}】Cookie无变化")
 
-            # 打印完整的更新后Cookie（可选择性启用）
-            logger.info(f"【{self.cookie_id}】更新后的完整Cookie: {self.cookies_str}")
+            # 只记录更新后Cookie长度，禁止输出明文（红线）
+            logger.info(f"【{self.cookie_id}】更新后Cookie长度: {len(self.cookies_str)} (内容已脱敏)")
 
             # 打印主要的Cookie字段详情
             important_cookies = ['_m_h5_tk', '_m_h5_tk_enc', 'cookie2', 't', 'sgcookie', 'unb', 'uc1', 'uc3', 'uc4']

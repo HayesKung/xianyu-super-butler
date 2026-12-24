@@ -30,6 +30,8 @@ export interface AccountDetail {
   id: string;
   value?: string; // cookie value from backend
   cookie?: string; // alias for value
+  cookie_length?: number; // 已保存Cookie长度（脱敏，仅长度）
+  cookie_fields?: number; // 已保存Cookie字段数（脱敏）
   enabled: boolean;
   auto_confirm: boolean;
   remark?: string;

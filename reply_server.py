@@ -1449,9 +1449,15 @@ def get_cookies_details(current_user: Dict[str, Any] = Depends(get_current_user)
         cookie_details = db_manager.get_cookie_details(cookie_id)
         remark = cookie_details.get('remark', '') if cookie_details else ''
 
+        # 仅返回脱敏长度/字段数，不返回Cookie明文；供管理页判断登录态是否已落库
+        cookie_value = user_cookies.get(cookie_id) or ''
+        cookie_field_count = len([p for p in cookie_value.split(';') if '=' in p])
+
         result.append({
             'id': cookie_id,
             'has_cookie': True,
+            'cookie_length': len(cookie_value),
+            'cookie_fields': cookie_field_count,
             'enabled': cookie_enabled,
             'auto_confirm': auto_confirm,
             'remark': remark,
@@ -2347,12 +2353,14 @@ async def check_qr_code_status(session_id: str, current_user: Dict[str, Any] = D
 
             # 获取会话状态
             status_info = qr_login_manager.get_session_status(session_id)
-            log_with_user('info', f"获取会话状态1111111: {status_info}", current_user)
+            # 扫码会话状态含Cookie明文，只记录状态与Cookie长度（红线）
+            _safe_status = {k: (f'<masked len={len(str(v))}>' if k == 'cookies' else v) for k, v in status_info.items()} if isinstance(status_info, dict) else status_info
+            log_with_user('info', f"获取扫码会话状态: {_safe_status}", current_user)
             if status_info['status'] == 'success':
-                log_with_user('info', f"获取会话状态22222222: {status_info}", current_user)
+                log_with_user('info', f"扫码登录成功，开始处理Cookie: {_safe_status}", current_user)
                 # 登录成功，处理Cookie（现在包含获取真实cookie的逻辑）
                 cookies_info = qr_login_manager.get_session_cookies(session_id)
-                log_with_user('info', f"获取会话Cookie: {cookies_info}", current_user)
+                log_with_user('info', f"获取会话Cookie: 长度={len(cookies_info.get('cookies', '') or '')}, 字段数={len((cookies_info.get('cookies', '') or '').split(';'))}", current_user)
                 if cookies_info:
                     account_info = await process_qr_login_cookies(
                         cookies_info['cookies'],
@@ -2428,12 +2436,19 @@ async def process_qr_login_cookies(cookies: str, unb: str, current_user: Dict[st
                 user_id=user_id
             )
 
-            # 执行cookie刷新获取真实cookie
-            refresh_success = await temp_instance.refresh_cookies_from_qr_login(
-                qr_cookies_str=cookies,
-                cookie_id=account_id,
-                user_id=user_id
-            )
+            # 执行cookie刷新获取真实cookie；Playwright驱动偶发断连时重试一次再降级
+            refresh_success = False
+            for attempt in range(2):
+                refresh_success = await temp_instance.refresh_cookies_from_qr_login(
+                    qr_cookies_str=cookies,
+                    cookie_id=account_id,
+                    user_id=user_id
+                )
+                if refresh_success:
+                    break
+                if attempt == 0:
+                    log_with_user('warning', f"扫码登录真实cookie获取未完成，重试一次: {account_id}", current_user)
+                    await asyncio.sleep(1)
 
             if refresh_success:
                 log_with_user('info', f"扫码登录真实cookie获取成功: {account_id}", current_user)

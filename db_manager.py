@@ -1120,8 +1120,12 @@ class DBManager:
                 if len(params) > 0:
                     # 限制参数长度，避免日志过长
                     formatted_params = []
+                    is_cookie_sql = 'cookies' in sql.lower()
                     for param in params:
-                        if isinstance(param, str) and len(param) > 100:
+                        # Cookie 落库日志只记录长度，绝不输出明文（红线）
+                        if isinstance(param, str) and (is_cookie_sql or 'cookie2=' in param or '_m_h5_tk=' in param) and (len(param) > 50 or '=' in param):
+                            formatted_params.append(f"<cookie masked len={len(param)}>")
+                        elif isinstance(param, str) and len(param) > 100:
                             formatted_params.append(f"{param[:100]}...")
                         else:
                             formatted_params.append(repr(param))
@@ -1157,7 +1161,12 @@ class DBManager:
     
     # -------------------- Cookie操作 --------------------
     def save_cookie(self, cookie_id: str, cookie_value: str, user_id: int = None) -> bool:
-        """保存Cookie到数据库，如存在则更新"""
+        """保存Cookie到数据库，如存在则更新；拒绝空/过短Cookie覆盖已有有效登录态"""
+        cookie_str = '' if cookie_value is None else str(cookie_value).strip()
+        if len(cookie_str) < 50:
+            logger.warning(f"拒绝保存空或过短Cookie: {cookie_id} (length={len(cookie_str)})")
+            return False
+        cookie_value = cookie_str
         with self.lock:
             try:
                 cursor = self.conn.cursor()
@@ -1358,7 +1367,14 @@ class DBManager:
     def update_cookie_account_info(self, cookie_id: str, cookie_value: str = None, username: str = None, password: str = None, show_browser: bool = None, user_id: int = None) -> bool:
         """更新Cookie的账号信息（包括cookie值、用户名、密码和显示浏览器设置）
         如果记录不存在，会先创建记录（需要提供cookie_value和user_id）
+        拒绝空/过短Cookie落库，防止扫码刷新失败把有效登录态覆盖为 0 长度。
         """
+        if cookie_value is not None:
+            cookie_str = str(cookie_value).strip()
+            if len(cookie_str) < 50:
+                logger.warning(f"拒绝更新空或过短Cookie: {cookie_id} (length={len(cookie_str)})")
+                return False
+            cookie_value = cookie_str
         with self.lock:
             try:
                 cursor = self.conn.cursor()

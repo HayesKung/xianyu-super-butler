@@ -419,10 +419,17 @@ const AccountList: React.FC = () => {
                 <textarea
                   value={editForm.cookie}
                   onChange={(e) => setEditForm({ ...editForm, cookie: e.target.value })}
-                  placeholder="更新账号Cookie"
+                  placeholder="留空表示不修改；粘贴新Cookie才会覆盖"
                   className="w-full ios-input px-4 py-3 rounded-xl h-32 resize-none font-mono text-xs"
                 />
-                <p className="text-xs text-gray-500 mt-1">当前Cookie长度: {editForm.cookie.length} 字符</p>
+                {editForm.cookie ? (
+                  <p className="text-xs text-gray-500 mt-1">待保存新Cookie长度: {editForm.cookie.length} 字符</p>
+                ) : (
+                  <p className="text-xs text-gray-500 mt-1">
+                    当前已保存Cookie长度: {editingAccount?.cookie_length ?? 0} 字符
+                    {editingAccount?.cookie_fields ? `（${editingAccount.cookie_fields} 个字段）` : ''}；明文不回显，留空不修改
+                  </p>
+                )}
               </div>
 
               {/* 自动确认收货 */}

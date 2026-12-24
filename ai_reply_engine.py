@@ -231,23 +231,38 @@ class AIReplyEngine:
             raise Exception(f"Gemini API 响应格式错误: {result}")
 
     def _call_openai_api(self, client: OpenAI, settings: dict, messages: list, max_tokens: int = 100, temperature: float = 0.7) -> str:
-        """调用OpenAI兼容API"""
-        try:
-            logger.info(f"调用OpenAI API: model={settings['model_name']}, base_url={settings.get('base_url', 'default')}")
-            response = client.chat.completions.create(
-                model=settings['model_name'],
-                messages=messages,
-                max_tokens=max_tokens,
-                temperature=temperature
-            )
-            return response.choices[0].message.content.strip()
-        except Exception as e:
-            logger.error(f"OpenAI API调用失败: {e}")
-            # 如果有详细的错误信息，打印出来
-            if hasattr(e, 'response'):
-                logger.error(f"响应状态码: {getattr(e.response, 'status_code', 'unknown')}")
-                logger.error(f"响应内容: {getattr(e.response, 'text', 'unknown')}")
-            raise
+        """调用OpenAI兼容API；新模型仅接受 max_completion_tokens，旧模型用 max_tokens。"""
+        model_name = settings['model_name']
+        base_url = settings.get('base_url', 'default')
+        logger.info(f"调用OpenAI API: model={model_name}, base_url={base_url}")
+
+        # OpenAI 新模型（如 gpt-6-luna）不再支持 max_tokens，需使用 max_completion_tokens；
+        # 其他 OpenAI 兼容端点仍以 max_tokens 为主，失败时自动切换另一参数重试一次。
+        token_keys = ('max_completion_tokens', 'max_tokens') if 'api.openai.com' in str(base_url) else ('max_tokens', 'max_completion_tokens')
+        # 新模型还可能拒绝自定义 temperature（仅支持默认值 1），按优先级依次降级重试
+        attempts = [(tk, with_temp) for tk in token_keys for with_temp in (True, False)]
+        last_error = None
+        for idx, (token_key, use_temperature) in enumerate(attempts):
+            kwargs = {'model': model_name, 'messages': messages, token_key: max_tokens}
+            if use_temperature:
+                kwargs['temperature'] = temperature
+            try:
+                response = client.chat.completions.create(**kwargs)
+                return (response.choices[0].message.content or '').strip()
+            except Exception as e:
+                last_error = e
+                err_text = str(e)
+                err_low = err_text.lower()
+                is_param_error = any(k in err_low for k in ('unsupported parameter', 'unsupported value', 'does not support'))
+                if is_param_error and idx + 1 < len(attempts):
+                    logger.warning(f"OpenAI 参数不兼容({token_key}, temperature={use_temperature})，自动降级重试")
+                    continue
+                logger.error(f"OpenAI API调用失败: {err_text[:300]}")
+                if hasattr(e, 'response'):
+                    logger.error(f"响应状态码: {getattr(e.response, 'status_code', 'unknown')}")
+                    logger.error(f"响应内容: {str(getattr(e.response, 'text', 'unknown'))[:300]}")
+                raise
+        raise last_error
 
     def is_ai_enabled(self, cookie_id: str) -> bool:
         """检查指定账号是否启用AI回复"""
