@@ -278,6 +278,17 @@ export const addBrowserEvent = async (payload: {
     }
 };
 
+// 期0 健康监控 & 期1 自动闭环本机开关
+export const getHealthStatus = async (): Promise<any> => get('/health-status');
+const _autoloopPost = async (path: string, payload: Record<string, unknown>): Promise<any> => {
+    const token = await getBrowserEventToken();
+    return post(path, payload, { 'X-Browser-Event-Token': token });
+};
+export const setAutoLoopSwitch = async (enable: boolean): Promise<any> =>
+    _autoloopPost('/browser-mode/auto-loop/switch', { enable });
+export const syncLedgerCount = async (expectedOnSale: number): Promise<any> =>
+    _autoloopPost('/browser-mode/auto-loop/ledger-sync', { expected_on_sale: expectedOnSale });
+
 export const syncItemsFromAccount = async (cookieId: string): Promise<any> => {
     return post('/items/get-all-from-account', { cookie_id: cookieId });
 }

@@ -1,5 +1,5 @@
 import React from 'react';
-import { LayoutDashboard, Users, ShoppingBag, CreditCard, Settings, LogOut, Box, Sparkles, Zap, MessageSquare, TerminalSquare, ClipboardList } from 'lucide-react';
+import { LayoutDashboard, Users, ShoppingBag, CreditCard, Settings, LogOut, Box, Sparkles, Zap, MessageSquare, TerminalSquare, ClipboardList, Activity } from 'lucide-react';
 
 interface SidebarProps {
   activeTab: string;
@@ -17,6 +17,7 @@ const Sidebar: React.FC<SidebarProps> = ({ activeTab, setActiveTab, onLogout }) 
     { id: 'keywords', icon: MessageSquare, label: '关键词管理' },
     { id: 'settings', icon: Settings, label: '系统与AI' },
     { id: 'customer-events', icon: ClipboardList, label: '客服事件' },
+    { id: 'health', icon: Activity, label: '健康状态' },
     { id: 'logs', icon: TerminalSquare, label: '运行日志' },
   ];
 

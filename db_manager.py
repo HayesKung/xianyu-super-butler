@@ -9,6 +9,7 @@ import string
 import aiohttp
 import io
 import base64
+from datetime import datetime, timedelta
 from PIL import Image, ImageDraw, ImageFont
 from typing import List, Tuple, Dict, Optional, Any
 from loguru import logger
@@ -499,6 +500,54 @@ class DBManager:
                 content TEXT DEFAULT '',
                 result TEXT DEFAULT '',
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            ''')
+
+            # 期0 健康监控三信号（单例表）
+            cursor.execute('''
+            CREATE TABLE IF NOT EXISTS watcher_health (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                last_heartbeat TEXT DEFAULT '',
+                last_buyer_message TEXT DEFAULT '',
+                last_anomaly_type TEXT DEFAULT '',
+                last_anomaly_at TEXT DEFAULT '',
+                anomaly_streak INTEGER DEFAULT 0,
+                last_alert_signal TEXT DEFAULT '',
+                last_alert_at TEXT DEFAULT '',
+                updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+            )
+            ''')
+            cursor.execute('INSERT OR IGNORE INTO watcher_health (id) VALUES (1)')
+
+            # 期1 自动闭环：总开关/轮次限额/风控停发、消息指纹幂等、单会话接管暂停
+            cursor.execute('''
+            CREATE TABLE IF NOT EXISTS auto_loop_state (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                master_switch TEXT DEFAULT 'off',
+                round_key TEXT DEFAULT '',
+                round_count INTEGER DEFAULT 0,
+                risk_halt INTEGER DEFAULT 0,
+                risk_reason TEXT DEFAULT '',
+                risk_halt_at TEXT DEFAULT '',
+                updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+            )
+            ''')
+            cursor.execute('INSERT OR IGNORE INTO auto_loop_state (id) VALUES (1)')
+            cursor.execute('''
+            CREATE TABLE IF NOT EXISTS auto_loop_messages (
+                fingerprint TEXT PRIMARY KEY,
+                conversation TEXT DEFAULT '',
+                intent TEXT DEFAULT '',
+                action TEXT DEFAULT '',
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP
+            )
+            ''')
+            cursor.execute('''
+            CREATE TABLE IF NOT EXISTS auto_loop_takeovers (
+                conversation TEXT PRIMARY KEY,
+                paused_until TEXT NOT NULL,
+                reason TEXT DEFAULT '',
+                updated_at TEXT DEFAULT CURRENT_TIMESTAMP
             )
             ''')
 
@@ -2567,6 +2616,139 @@ class DBManager:
             except Exception as e:
                 logger.error(f"读取浏览器事件失败: {e}")
                 return []
+
+    def get_watcher_health(self) -> Dict[str, Any]:
+        """读取健康监控三信号单例状态。"""
+        with self.lock:
+            try:
+                cursor = self.conn.cursor()
+                cursor.execute('SELECT * FROM watcher_health WHERE id = 1')
+                row = cursor.fetchone()
+                if not row:
+                    return {}
+                cols = [d[0] for d in cursor.description]
+                return dict(zip(cols, row))
+            except Exception as e:
+                logger.error(f"读取 watcher 健康状态失败: {e}")
+                return {}
+
+    def upsert_watcher_health(self, patch: Dict[str, Any]) -> Dict[str, Any]:
+        """更新健康监控三信号字段并返回最新状态。"""
+        allowed = (
+            'last_heartbeat', 'last_buyer_message', 'last_anomaly_type',
+            'last_anomaly_at', 'anomaly_streak', 'last_alert_signal', 'last_alert_at',
+        )
+        fields = {k: v for k, v in patch.items() if k in allowed}
+        if not fields:
+            return self.get_watcher_health()
+        fields['updated_at'] = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+        with self.lock:
+            try:
+                cursor = self.conn.cursor()
+                sets = ', '.join(f'{k} = ?' for k in fields)
+                cursor.execute(f'UPDATE watcher_health SET {sets} WHERE id = 1', tuple(fields.values()))
+                self.conn.commit()
+                cursor.execute('SELECT * FROM watcher_health WHERE id = 1')
+                cols = [d[0] for d in cursor.description]
+                return dict(zip(cols, cursor.fetchone()))
+            except Exception as e:
+                logger.error(f"更新 watcher 健康状态失败: {e}")
+                self.conn.rollback()
+                return self.get_watcher_health()
+
+    def get_auto_loop_state(self) -> Dict[str, Any]:
+        """读取自动闭环总开关、轮次计数与风控停发状态。"""
+        with self.lock:
+            try:
+                cursor = self.conn.cursor()
+                cursor.execute('SELECT * FROM auto_loop_state WHERE id = 1')
+                row = cursor.fetchone()
+                if not row:
+                    return {'master_switch': 'off', 'round_key': '', 'round_count': 0, 'risk_halt': 0}
+                return dict(zip([d[0] for d in cursor.description], row))
+            except Exception as e:
+                logger.error(f"读取自动闭环状态失败: {e}")
+                return {'master_switch': 'off', 'round_key': '', 'round_count': 0, 'risk_halt': 0}
+
+    def upsert_auto_loop_state(self, patch: Dict[str, Any]) -> Dict[str, Any]:
+        allowed = ('master_switch', 'round_key', 'round_count', 'risk_halt', 'risk_reason', 'risk_halt_at')
+        fields = {k: v for k, v in patch.items() if k in allowed}
+        if not fields:
+            return self.get_auto_loop_state()
+        fields['updated_at'] = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+        with self.lock:
+            try:
+                cursor = self.conn.cursor()
+                sets = ', '.join(f'{k} = ?' for k in fields)
+                cursor.execute(f'UPDATE auto_loop_state SET {sets} WHERE id = 1', tuple(fields.values()))
+                self.conn.commit()
+                cursor.execute('SELECT * FROM auto_loop_state WHERE id = 1')
+                return dict(zip([d[0] for d in cursor.description], cursor.fetchone()))
+            except Exception as e:
+                logger.error(f"更新自动闭环状态失败: {e}")
+                self.conn.rollback()
+                return self.get_auto_loop_state()
+
+    def auto_loop_fingerprint_exists(self, fingerprint: str) -> bool:
+        with self.lock:
+            try:
+                cursor = self.conn.cursor()
+                cursor.execute('SELECT 1 FROM auto_loop_messages WHERE fingerprint = ?', (str(fingerprint),))
+                return cursor.fetchone() is not None
+            except Exception as e:
+                logger.error(f"查询消息指纹失败: {e}")
+                return True  # fail-closed：查不到表时不重复发送
+
+    def add_auto_loop_fingerprint(self, fingerprint: str, conversation: str = '', intent: str = '', action: str = '') -> bool:
+        with self.lock:
+            try:
+                cursor = self.conn.cursor()
+                cursor.execute('''
+                    INSERT INTO auto_loop_messages (fingerprint, conversation, intent, action)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT(fingerprint) DO UPDATE SET
+                        intent = excluded.intent,
+                        action = excluded.action
+                    WHERE auto_loop_messages.action = 'reserved'
+                ''', (str(fingerprint), str(conversation)[:80], str(intent)[:40], str(action)[:40]))
+                self.conn.commit()
+                return cursor.rowcount > 0
+            except Exception as e:
+                logger.error(f"写入消息指纹失败: {e}")
+                self.conn.rollback()
+                return False
+
+    def get_takeover_pause(self, conversation: str) -> Optional[str]:
+        """返回该会话的接管暂停截止时间（%Y-%m-%d %H:%M:%S），未暂停返回 None。"""
+        with self.lock:
+            try:
+                cursor = self.conn.cursor()
+                cursor.execute('SELECT paused_until FROM auto_loop_takeovers WHERE conversation = ?', (str(conversation),))
+                row = cursor.fetchone()
+                return row[0] if row else None
+            except Exception as e:
+                logger.error(f"读取接管暂停失败: {e}")
+                return '2099-01-01 00:00:00'  # fail-closed
+
+    def set_takeover_pause(self, conversation: str, minutes: int = 30, reason: str = '') -> bool:
+        until = (datetime.now() + timedelta(minutes=max(1, min(120, int(minutes))))).strftime('%Y-%m-%d %H:%M:%S')
+        with self.lock:
+            try:
+                cursor = self.conn.cursor()
+                cursor.execute('''
+                    INSERT INTO auto_loop_takeovers (conversation, paused_until, reason, updated_at)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT(conversation) DO UPDATE SET
+                        paused_until = excluded.paused_until,
+                        reason = excluded.reason,
+                        updated_at = excluded.updated_at
+                ''', (str(conversation)[:80], until, str(reason)[:80], datetime.now().strftime('%Y-%m-%d %H:%M:%S')))
+                self.conn.commit()
+                return True
+            except Exception as e:
+                logger.error(f"设置接管暂停失败: {e}")
+                self.conn.rollback()
+                return False
 
     def set_system_setting(self, key: str, value: str, description: str = None) -> bool:
         """设置系统设置"""

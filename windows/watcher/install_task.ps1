@@ -2,7 +2,7 @@
 # Installs the read-only Xianyu watcher scheduled task:
 #   07:00-23:00 every 5 minutes, 23:00-07:00 every 30 minutes.
 # Failures are written to data\watcher.log only; no popups.
-param([switch]$Uninstall)
+param([switch]$Uninstall, [switch]$AutoLoop)
 
 $ErrorActionPreference = 'Stop'
 $taskName = 'XianyuWatcherReadOnly'
@@ -26,8 +26,9 @@ if ($Uninstall) {
 
 try {
     $script = Join-Path $PSScriptRoot 'watcher.ps1'
+    $extra = if ($AutoLoop) { ' --auto-loop' } else { '' }
     $action = New-ScheduledTaskAction -Execute 'powershell.exe' `
-        -Argument "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$script`""
+        -Argument "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$script`"$extra"
 
     $day = New-ScheduledTaskTrigger -Daily -At '07:00'
     $day.Repetition = (New-ScheduledTaskTrigger -Once -At '07:00' `
@@ -39,12 +40,13 @@ try {
         -RepetitionInterval (New-TimeSpan -Minutes 30) `
         -RepetitionDuration (New-TimeSpan -Hours 8)).Repetition
 
+    $minutes = if ($AutoLoop) { 10 } else { 5 }
     $settings = New-ScheduledTaskSettingsSet -Hidden `
         -MultipleInstances IgnoreNew `
         -StartWhenAvailable `
         -AllowStartIfOnBatteries `
         -DontStopIfGoingOnBatteries `
-        -ExecutionTimeLimit (New-TimeSpan -Minutes 5)
+        -ExecutionTimeLimit (New-TimeSpan -Minutes $minutes)
 
     Register-ScheduledTask -TaskName $taskName `
         -Action $action `

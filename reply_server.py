@@ -526,8 +526,8 @@ def get_runtime_logs(lines: int = 200, level: str = 'ALL', current_user: Dict[st
 
 # ==================== 浏览器接管模式：只读规则 & 事件回写 ====================
 BROWSER_EVENT_TYPES = ('咨询', '订单', '定制', '退款', '投诉', '发货', '复盘')
-# 本机只读监听兜底使用的内部事件类型（不出现在客服手填下拉中）
-INTERNAL_EVENT_TYPES = ('unread_alert',)
+# 本机只读监听/自动闭环使用的内部事件类型（不出现在客服手填下拉中）
+INTERNAL_EVENT_TYPES = ('unread_alert', 'draft_escalation', 'auto_reply_sent', 'auto_reply_failed', 'risk_halt')
 PRICE_FLOOR = {
     '作图报价': 29.9,
     '作图底线': 19.9,
@@ -581,11 +581,14 @@ def get_browser_event_token(request: Request, _: Dict[str, Any] = Depends(get_cu
 
 
 @app.get('/browser-mode/rules')
-def get_browser_mode_rules(current_user: Dict[str, Any] = Depends(get_current_user)):
-    """只读规则与台账；凭据字段（Cookie明文、卡密内容、API Key、Token、Webhook）永不返回。"""
+def get_browser_mode_rules(request: Request, current_user: Dict[str, Any] = Depends(get_current_user_optional)):
+    """只读规则与台账；本机回环进程（watcher）免会话，远程仍须登录。凭据字段永不返回。"""
+    if not current_user and not _is_loopback_request(request):
+        raise HTTPException(status_code=403, detail='仅本机回环来源或已登录会话可读取规则')
     from db_manager import db_manager
     try:
-        user_id = current_user['user_id']
+        # 本机免会话读取（计划任务 watcher / 自动闭环）使用默认本机用户 1；登录会话按实际用户隔离
+        user_id = current_user['user_id'] if current_user else 1
         cookies = db_manager.get_all_cookies(user_id)
         cookie_ids = list(cookies.keys())
         placeholders = ','.join('?' for _ in cookie_ids) if cookie_ids else "''"
@@ -693,14 +696,21 @@ async def add_browser_mode_event(request: Request, payload: BrowserEventIn, curr
     try:
         data = payload.dict()
         data['action'] = data['action'] or data['event_type']
+        if data['event_type'] in INTERNAL_EVENT_TYPES:
+            from auto_loop import redact as _redact
+            for _k in ('content', 'result', 'note'):
+                data[_k] = _redact(data.get(_k), 200)
+            data['buyer'] = _redact(data.get('buyer'), 60)
         row = db_manager.add_browser_event(data)
         if not row:
             raise HTTPException(status_code=500, detail='事件写入失败')
+        # 日志脱敏：不落买家隐私原文、链接提取码、卡密内容
+        from auto_loop import redact as _redact
         logger.info(
-            f"[browser_event] 类型={data['event_type']} 买家={data['buyer']} "
-            f"商品={data['item'] or '未填写'} 动作={data['action']} "
-            f"内容={data['content'] or '-'} 结果={data['result'] or '-'} "
-            f"处理人={data['handled_by']} 账号={data['account'] or '未填写'}"
+            f"[browser_event] 类型={data['event_type']} 买家={_redact(data['buyer'], 40)} "
+            f"商品={_redact(data['item'] or '未填写', 60)} 动作={_redact(data['action'], 40)} "
+            f"内容={_redact(data['content'] or '-', 120)} 结果={_redact(data['result'] or '-', 120)} "
+            f"处理人={_redact(data['handled_by'], 30)} 账号={_redact(data['account'] or '未填写', 40)}"
         )
         if data['event_type'] == 'unread_alert':
             # 唤醒链：未读提醒立即经现有 Telegram 通道发群消息，唤醒客服侧
@@ -712,6 +722,16 @@ async def add_browser_mode_event(request: Request, payload: BrowserEventIn, curr
                 summary=data.get('content') or '见会话',
                 result=data.get('result') or '',
                 urgent=False,
+            )
+        elif data['event_type'] in ('draft_escalation', 'risk_halt'):
+            import push_notify
+            push_notify.notify(
+                '闲鱼健康告警' if data['event_type'] == 'risk_halt' else '闲鱼人工待办',
+                account=data.get('account') or '',
+                buyer=data['buyer'],
+                summary=data.get('content') or '见事件台账',
+                result=data.get('result') or '',
+                urgent=data['event_type'] == 'risk_halt',
             )
         return {'success': True, 'event': row}
     except HTTPException:
@@ -725,6 +745,294 @@ def list_browser_mode_events(limit: int = 100, event_type: str = None, _: None =
     """按时间倒序查询浏览器通道事件台账，可按事件类型筛选。"""
     from db_manager import db_manager
     return {'events': db_manager.get_browser_events(limit, event_type)}
+
+
+class HealthReportIn(BaseModel):
+    heartbeat: str = ''
+    last_buyer_message: str = ''
+    anomaly_type: str = ''
+    anomaly_detail: str = ''
+
+
+def _parse_iso_ts(value: str) -> Optional[float]:
+    if not value:
+        return None
+    for fmt in ('%Y-%m-%d %H:%M:%S', '%Y-%m-%dT%H:%M:%S', '%Y-%m-%dT%H:%M:%S.%f'):
+        try:
+            raw = value if fmt.endswith('%f') else value[:19]
+            return time.mktime(time.strptime(raw, fmt))
+        except Exception:
+            continue
+    return None
+
+
+@app.post('/browser-mode/health')
+async def report_watcher_health(request: Request, payload: HealthReportIn):
+    """期0 健康监控三信号上报（仅本机回环 + 本机令牌）；超阈值经 Telegram 通知，不自动重登。"""
+    if not _is_loopback_request(request):
+        raise HTTPException(status_code=403, detail='仅本机回环来源可上报健康状态')
+    if not hmac.compare_digest(request.headers.get('X-Browser-Event-Token', ''), _local_event_token()):
+        raise HTTPException(status_code=403, detail='事件令牌校验失败')
+
+    now_ts = time.time()
+    now_str = time.strftime('%Y-%m-%d %H:%M:%S')
+    cur = db_manager.get_watcher_health()
+    patch = {}
+    if payload.heartbeat:
+        patch['last_heartbeat'] = payload.heartbeat
+
+    # 最近买家消息时间：只前进，不回退
+    new_msg = _parse_iso_ts(payload.last_buyer_message)
+    old_msg = _parse_iso_ts(cur.get('last_buyer_message', ''))
+    if new_msg and (not old_msg or new_msg >= old_msg):
+        patch['last_buyer_message'] = payload.last_buyer_message
+
+    anomaly = (payload.anomaly_type or '').strip()[:40]
+    if anomaly:
+        streak = int(cur.get('anomaly_streak') or 0) + 1 if cur.get('last_anomaly_type') == anomaly else 1
+        patch.update({'last_anomaly_type': anomaly, 'last_anomaly_at': now_str, 'anomaly_streak': streak})
+    else:
+        patch.update({'last_anomaly_type': '', 'anomaly_streak': 0})
+
+    health = db_manager.upsert_watcher_health(patch)
+    alerts = []
+    heartbeat_ts = _parse_iso_ts(health.get('last_heartbeat', ''))
+    stale = heartbeat_ts is None or (now_ts - heartbeat_ts) > 15 * 60
+    repeat_anomaly = int(health.get('anomaly_streak') or 0) >= 3
+
+    last_alert_sig = health.get('last_alert_signal') or ''
+    last_alert_ts = _parse_iso_ts(health.get('last_alert_at', ''))
+    can_alert = last_alert_ts is None or (now_ts - last_alert_ts) >= 15 * 60
+
+    if stale or repeat_anomaly:
+        signal = 'watcher_heartbeat_stale' if stale else 'page_anomaly_repeat'
+        if signal == 'watcher_heartbeat_stale' and repeat_anomaly:
+            signal = 'watcher_heartbeat_stale+page_anomaly_repeat'
+        if can_alert or last_alert_sig != signal:
+            import push_notify
+            last_normal = health.get('last_heartbeat') or '无记录'
+            detail = (
+                f'异常信号：{signal}\n'
+                f'最后正常心跳：{last_normal}\n'
+                f'最近买家消息：{health.get("last_buyer_message") or "无记录"}\n'
+                f'页面异常：{health.get("last_anomaly_type") or "无"}（连续 {health.get("anomaly_streak") or 0} 轮）\n'
+                f'说明：仅通知，不自动重登/扫码'
+            )
+            logger.warning(f'[health_alert] signal={signal} last_normal={last_normal} streak={health.get("anomaly_streak")}')
+            push_notify.notify(
+                '闲鱼健康告警',
+                account='watcher',
+                buyer=signal,
+                summary=detail,
+                result=payload.anomaly_detail[:80],
+                urgent=True,
+            )
+            db_manager.upsert_watcher_health({'last_alert_signal': signal, 'last_alert_at': now_str})
+            alerts.append(signal)
+    return {'success': True, 'health': health, 'alerts': alerts}
+
+
+def _auto_switch_file() -> str:
+    return os.path.join(os.path.dirname(__file__), 'data', 'auto_reply_enabled.txt')
+
+
+def _auto_switch_on() -> bool:
+    p = _auto_switch_file()
+    if not os.path.isfile(p):
+        return False
+    try:
+        with open(p, 'r', encoding='utf-8') as f:
+            return f.read().strip().lower() == 'on'
+    except Exception:
+        return False
+
+
+def _auto_loop_guard(request: Request):
+    if not _is_loopback_request(request):
+        raise HTTPException(status_code=403, detail='仅本机回环来源可调用自动闭环接口')
+    if not hmac.compare_digest(request.headers.get('X-Browser-Event-Token', ''), _local_event_token()):
+        raise HTTPException(status_code=403, detail='事件令牌校验失败')
+
+
+@app.get('/health-status')
+def get_health_status(request: Request):
+    """本机状态页：三信号 + 自动发送总开关 + 风控/台账状态（不含任何凭据）。"""
+    if not _is_loopback_request(request):
+        raise HTTPException(status_code=403, detail='仅本机回环来源可查看健康状态')
+    health = db_manager.get_watcher_health()
+    loop = db_manager.get_auto_loop_state()
+    now_ts = time.time()
+    hb = _parse_iso_ts(health.get('last_heartbeat', ''))
+    signal_heartbeat = bool(hb and (now_ts - hb) <= 15 * 60)
+    signal_anomaly = int(health.get('anomaly_streak') or 0) < 3
+    expected = db_manager.get_system_setting('auto_loop_expected_on_sale')
+    from auto_loop import ledger_item_count
+    _, ledger_items = ledger_item_count(expected)
+    return {
+        'signals': {
+            'watcher_heartbeat': {
+                'ok': signal_heartbeat, 'last': health.get('last_heartbeat') or '',
+                'threshold': '15 分钟',
+            },
+            'last_buyer_message': {
+                'ok': True, 'last': health.get('last_buyer_message') or '',
+                'threshold': '仅展示',
+            },
+            'page_anomaly': {
+                'ok': signal_anomaly,
+                'last_type': health.get('last_anomaly_type') or '',
+                'last_at': health.get('last_anomaly_at') or '',
+                'streak': int(health.get('anomaly_streak') or 0),
+                'threshold': '连续 3 轮',
+            },
+        },
+        'auto_reply_enabled': _auto_switch_on(),
+        'switch_file': _auto_switch_file(),
+        'auto_loop': {
+            'master_switch': 'on' if _auto_switch_on() else 'off',
+            'risk_halt': bool(int(loop.get('risk_halt') or 0)),
+            'risk_reason': loop.get('risk_reason') or '',
+            'round_key': loop.get('round_key') or '',
+            'round_count': int(loop.get('round_count') or 0),
+        },
+        'ledger_items': ledger_items,
+        'expected_on_sale': expected or '',
+        'ledger_consistent': bool(expected) and int(expected) == ledger_items,
+        'updated_at': health.get('updated_at') or '',
+    }
+
+
+class AutoLoopDecideIn(BaseModel):
+    conversation: str = ''
+    buyer_text: str = ''
+    item_id: str = ''
+    item_title: str = ''
+    fingerprint: str = ''
+    expected_on_sale: Optional[int] = None
+
+
+@app.post('/browser-mode/auto-loop/decide')
+async def auto_loop_decide(request: Request, payload: AutoLoopDecideIn):
+    """期1 白名单判定与护栏（仅本机回环 + 本机令牌）；不接触凭据、不发送任何消息。"""
+    _auto_loop_guard(request)
+    from auto_loop import decide, redact
+    decision = decide(payload.dict())
+    logger.info(
+        f"[auto_loop] DECIDE conversation={redact(decision['conversation'], 50)} "
+        f"action={decision['action']} intent={decision['intent']} "
+        f"rule={decision['rule']} reason={redact(decision['reason'], 120)}"
+    )
+    return decision
+
+
+class AutoLoopResultIn(BaseModel):
+    fingerprint: str
+    conversation: str = ''
+    intent: str = ''
+    action: str = ''
+    confirmed: bool = False
+    detail: str = ''
+
+
+@app.post('/browser-mode/auto-loop/result')
+async def auto_loop_result(request: Request, payload: AutoLoopResultIn):
+    """回读确认结果：仅确认发出才记成功，未确认不重发并通知人工。"""
+    _auto_loop_guard(request)
+    from auto_loop import record_result, redact
+    record_result(payload.fingerprint, payload.conversation, payload.intent, payload.action, payload.confirmed)
+    event_type = 'auto_reply_sent' if payload.confirmed else 'auto_reply_failed'
+    row = db_manager.add_browser_event({
+        'buyer': redact(payload.conversation, 60) or '未知会话',
+        'action': event_type,
+        'event_type': event_type,
+        'content': redact(f'意图={payload.intent or "未知"}; 确认={payload.confirmed}', 120),
+        'result': redact(payload.detail or ('回读确认已发出' if payload.confirmed else '回读未确认，不重发转人工'), 160),
+        'account': 'chrome-cdp-auto-loop',
+        'handled_by': 'auto_loop',
+        'status': 'done' if payload.confirmed else 'pending',
+    })
+    if not payload.confirmed:
+        import push_notify
+        push_notify.notify(
+            '闲鱼人工待办',
+            account='chrome-cdp-auto-loop',
+            buyer=redact(payload.conversation, 60),
+            summary=f'自动发送回读未确认，不重发；{redact(payload.detail, 100)}',
+            urgent=True,
+        )
+    return {'success': True, 'event': row}
+
+
+class AutoLoopControlIn(BaseModel):
+    conversation: str = ''
+    reason: str = ''
+    enable: Optional[bool] = None
+    expected_on_sale: Optional[int] = None
+
+
+@app.post('/browser-mode/auto-loop/takeover')
+async def auto_loop_takeover(request: Request, payload: AutoLoopControlIn):
+    """人工接管：同会话暂停自动回复 30 分钟，防双通道抢话。"""
+    _auto_loop_guard(request)
+    from auto_loop import redact
+    conv = redact(payload.conversation, 60) or '未知会话'
+    ok = db_manager.set_takeover_pause(conv, 30, redact(payload.reason, 80) or '人工接管')
+    logger.info(f'[auto_loop] TAKEOVER conversation={conv} pause_minutes=30 reason={redact(payload.reason, 80)}')
+    return {'success': ok, 'conversation': conv, 'pause_minutes': 30}
+
+
+@app.post('/browser-mode/auto-loop/risk-halt')
+async def auto_loop_risk_halt(request: Request, payload: AutoLoopControlIn):
+    """风控停发：滑块/警告/限流时立即停自动发送，只通知，不重试绕过。"""
+    _auto_loop_guard(request)
+    from auto_loop import redact
+    reason = redact(payload.reason, 160) or '检测到风控/验证提示'
+    state = db_manager.upsert_auto_loop_state({
+        'risk_halt': 1,
+        'risk_reason': reason,
+        'risk_halt_at': time.strftime('%Y-%m-%d %H:%M:%S'),
+    })
+    db_manager.upsert_watcher_health({'last_anomaly_type': 'risk_prompt', 'last_anomaly_at': time.strftime('%Y-%m-%d %H:%M:%S')})
+    row = db_manager.add_browser_event({
+        'buyer': '风控停发',
+        'action': 'risk_halt',
+        'event_type': 'risk_halt',
+        'content': reason,
+        'result': '已停自动发送，仅通知，不重试绕过',
+        'account': 'chrome-cdp-auto-loop',
+        'handled_by': 'auto_loop',
+        'status': 'pending',
+    })
+    logger.warning(f'[auto_loop] RISK_HALT reason={reason}')
+    import push_notify
+    push_notify.notify('闲鱼健康告警', account='watcher', buyer='risk_halt', summary=f'风控停发：{reason}', urgent=True)
+    return {'success': True, 'state': state, 'event': row}
+
+
+@app.post('/browser-mode/auto-loop/switch')
+async def auto_loop_switch(request: Request, payload: AutoLoopControlIn):
+    """一键总开关（默认关）；开关文件与数据库状态同步，发现+通知不受影响。"""
+    _auto_loop_guard(request)
+    enable = bool(payload.enable)
+    os.makedirs(os.path.dirname(_auto_switch_file()), exist_ok=True)
+    with open(_auto_switch_file(), 'w', encoding='utf-8') as f:
+        f.write('on' if enable else 'off')
+    state = db_manager.upsert_auto_loop_state({'master_switch': 'on' if enable else 'off'})
+    logger.info(f'[auto_loop] SWITCH master_switch={state["master_switch"]} (file-only, no credential access)')
+    return {'success': True, 'auto_reply_enabled': enable, 'switch_file': _auto_switch_file(), 'state': state}
+
+
+@app.post('/browser-mode/auto-loop/ledger-sync')
+async def auto_loop_ledger_sync(request: Request, payload: AutoLoopControlIn):
+    """设置管家台账对应的在售件数口径；不一致时停自动答价/库存。"""
+    _auto_loop_guard(request)
+    if payload.expected_on_sale is None or int(payload.expected_on_sale) <= 0:
+        raise HTTPException(status_code=400, detail='expected_on_sale 须为正整数')
+    db_manager.set_system_setting('auto_loop_expected_on_sale', str(int(payload.expected_on_sale)), '自动闭环在售件数口径')
+    from auto_loop import ledger_item_count
+    ok, ledger = ledger_item_count(payload.expected_on_sale)
+    logger.info(f'[auto_loop] LEDGER_SYNC expected={payload.expected_on_sale} ledger={ledger} consistent={ok}')
+    return {'success': True, 'expected_on_sale': int(payload.expected_on_sale), 'ledger_items': ledger, 'consistent': ok}
 
 
 @app.get('/health')

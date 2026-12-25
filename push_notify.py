@@ -139,6 +139,19 @@ def _format(event: str, data: Dict[str, Any], urgent: bool = False) -> str:
             f'未读数：{cnt}',
             f'时间：{stamp}',
         ])
+    elif event == '闲鱼健康告警':
+        return '\n'.join([
+            '🚨 闲鱼健康告警',
+            str(data.get('summary') or '发现异常信号')[:400],
+            f'时间：{stamp}',
+        ])
+    elif event == '闲鱼人工待办':
+        return '\n'.join([
+            '闲鱼人工待办（自动发送未执行）',
+            f'会话标题：{data.get("buyer") or "未知会话"}',
+            f'说明：{str(data.get("summary") or "见事件台账")[:200]}',
+            f'时间：{stamp}',
+        ])
     elif event == '测试推送':
         lines.append('这是一条测试通知，收到即表示推送链路正常。')
     else:
@@ -312,8 +325,8 @@ def notify(event: str, *, account: str = '', buyer: str = '', buyer_id: str = ''
         'item': item, 'summary': summary, 'order_id': order_id,
         'amount': amount, 'result': result,
     }
-    if event == '闲鱼未读提醒':
-        # 本机 watcher 已按会话去重，直达群聊唤醒客服，不参与合并窗口
+    if event in ('闲鱼未读提醒', '闲鱼健康告警', '闲鱼人工待办'):
+        # 本机 watcher / 自动闭环内部事件，直达群聊唤醒客服，不参与合并窗口
         text = _format(event, data, urgent=urgent)
         _spawn(text, event, urgent=urgent)
         return

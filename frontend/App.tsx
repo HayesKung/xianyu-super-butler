@@ -8,6 +8,7 @@ import ItemList from './components/ItemList';
 import Settings from './components/Settings';
 import LogViewer from './components/LogViewer';
 import CustomerEvents from './components/CustomerEvents';
+import HealthStatus from './components/HealthStatus';
 import Keywords from './components/Keywords';
 import { login, verifySession } from './services/api';
 import { ShieldCheck, ArrowRight, Loader2, User, Lock, TerminalSquare } from 'lucide-react';
@@ -193,6 +194,7 @@ const App: React.FC = () => {
       case 'keywords': return <Keywords />;
       case 'settings': return <Settings />;
       case 'customer-events': return <CustomerEvents />;
+      case 'health': return <HealthStatus />;
       case 'logs': return <LogViewer />;
       default: return <Dashboard />;
     }

@@ -30,6 +30,7 @@ TOKEN_FILE = DATA_DIR / 'browser_event_token.txt'
 DEFAULT_CDP = os.getenv('WATCHER_CDP_URL', 'http://127.0.0.1:9222')
 DEFAULT_IM_URL = os.getenv('WATCHER_IM_URL', 'https://www.goofish.com/im')
 BUTLER_EVENTS = os.getenv('WATCHER_BUTLER_URL', 'http://127.0.0.1:8082/browser-mode/events')
+BUTLER_HEALTH = os.getenv('WATCHER_BUTLER_HEALTH', 'http://127.0.0.1:8082/browser-mode/health')
 EVENT_TYPE = 'unread_alert'
 MAX_ALERTS_PER_RUN = 20
 
@@ -149,11 +150,16 @@ EXTRACT_JS = r"""
     /扫码登录|登录后查看|请登录|手机淘宝扫码/.test(bodyText) ||
     (shortText.length < 120 && /登录/.test(shortText))
   );
+  const riskPrompt = /滑块|安全验证|操作频繁|账号异常|访问受限|风控|警告|被限制/.test(bodyText);
+  const imPageReady = /goofish\.com\/im/.test(location.href || '') &&
+    (found.length > 0 || /消息|会话|全部|未读|拍下/.test(bodyText));
   return {
     conversations: found,
     title: document.title || '',
     url: location.href || '',
     login_wall: loginWall,
+    risk_prompt: riskPrompt,
+    im_page_ready: imPageReady,
   };
 }
 """
@@ -280,11 +286,126 @@ def post_alert(token: str, nickname: str, unread: int) -> bool:
         return False
 
 
+def post_health(token: str, anomaly_type: str = '', anomaly_detail: str = '', last_buyer_message: str = '') -> bool:
+    """期0 健康三信号心跳上报；仅通知，不自动重登或扫码。"""
+    now = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+    payload = {
+        'heartbeat': now,
+        'last_buyer_message': last_buyer_message or '',
+        'anomaly_type': anomaly_type or '',
+        'anomaly_detail': anomaly_detail or '',
+    }
+    try:
+        r = requests.post(
+            BUTLER_HEALTH,
+            json=payload,
+            headers={'X-Browser-Event-Token': token},
+            timeout=10,
+        )
+        if r.status_code == 200 and (r.json().get('success') or False):
+            alerts = r.json().get('alerts') or []
+            if alerts:
+                log(f'HEALTH_ALERT signals={",".join(alerts)}')
+            else:
+                log('HEARTBEAT_OK')
+            return True
+        log(f'HEALTH_FAILED status={r.status_code}')
+        return False
+    except Exception as e:
+        log(f'HEALTH_ERROR err={type(e).__name__}: {str(e)[:120]}')
+        return False
+
+
+def run_once(args, token: str) -> dict:
+    """单轮发现；返回心跳/异常信息供主流程统一上报。"""
+    now = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+    try:
+        snapshot = open_im_page(args.cdp, args.url)
+    except Exception as e:
+        log(f'CDP_ERROR err={type(e).__name__}: {str(e)[:160]}')
+        return {'anomaly_type': 'cdp_error', 'anomaly_detail': type(e).__name__}
+
+    convs = snapshot.get('conversations') or []
+    # Deduplicate by nickname inside one run, keeping max unread count.
+    merged = {}
+    for c in convs:
+        name = str(c.get('nickname') or '未知会话').strip()[:60] or '未知会话'
+        try:
+            cnt = max(0, min(99, int(c.get('unread') or 0)))
+        except Exception:
+            continue
+        if cnt > 0:
+            merged[name] = max(merged.get(name, 0), cnt)
+
+    if snapshot.get('risk_prompt'):
+        log('RISK_PROMPT detected on IM page; no alert or auto-send')
+        return {'anomaly_type': 'risk_prompt', 'anomaly_detail': '页面出现风控/验证提示', 'last_buyer_message': now if merged else ''}
+    if snapshot.get('login_wall'):
+        log('LOGIN_WALL dedicated Chrome profile not logged in to Xianyu; no alert sent')
+        return {'anomaly_type': 'login_wall', 'anomaly_detail': '未登录', 'last_buyer_message': now if merged else ''}
+    if not snapshot.get('im_page_ready') and not merged:
+        log('PAGE_NOT_READY IM page badge area unavailable')
+        return {'anomaly_type': 'badge_parse_empty', 'anomaly_detail': '角标读不到', 'last_buyer_message': ''}
+
+    state = load_state()
+    prev_last = dict(state.get('last', {}))
+    last = dict(prev_last)
+    pending = [(name, cnt) for name, cnt in merged.items() if cnt > int(last.get(name, 0) or 0)]
+    pending.sort(key=lambda x: (-x[1], x[0]))
+
+    if not pending:
+        # 同步所有会话的当前未读数（含归零），避免「清零后新消息数不超过旧值」漏报
+        for name, cnt in merged.items():
+            last[name] = cnt
+        for old_name in list(last.keys()):
+            if old_name not in merged:
+                last[old_name] = 0
+        state['last'] = last
+        state['updated_at'] = now
+        save_state(state)
+        log(f'NO_NEW_UNREAD conversations={len(merged)} total_unread={sum(merged.values())}')
+        return {'anomaly_type': '', 'anomaly_detail': '', 'last_buyer_message': ''}
+
+    failed = set()
+    sent = 0
+    for name, cnt in pending[:MAX_ALERTS_PER_RUN]:
+        if args.dry_run:
+            log(f'DRY_RUN_ALERT nickname={name} unread={cnt}')
+            sent += 1
+            continue
+        if post_alert(token, name, cnt):
+            sent += 1
+        else:
+            failed.add(name)  # 失败保持旧状态，下一轮重试
+    for name, cnt in merged.items():
+        if name not in failed:
+            last[name] = cnt
+        elif name not in prev_last:
+            last.pop(name, None)
+    for old_name in list(last.keys()):
+        if old_name not in merged:
+            last[old_name] = 0
+    state['last'] = last
+    state['updated_at'] = now
+    save_state(state)
+    log(f'RUN_DONE conversations={len(merged)} new={len(pending)} sent={sent} dry_run={args.dry_run}')
+
+    if args.auto_loop and not args.dry_run:
+        try:
+            from auto_loop_runner import run_auto_loop
+            run_auto_loop(args.cdp, args.url, token, [n for n, _ in pending[:MAX_ALERTS_PER_RUN]])
+        except Exception as e:
+            log(f'AUTO_LOOP_ERROR err={type(e).__name__}: {str(e)[:160]}')
+
+    return {'anomaly_type': '', 'anomaly_detail': '', 'last_buyer_message': now}
+
+
 def main() -> int:
-    ap = argparse.ArgumentParser(description='Read-only Xianyu unread watcher over CDP')
+    ap = argparse.ArgumentParser(description='Local Xianyu unread watcher over CDP')
     ap.add_argument('--cdp', default=DEFAULT_CDP, help='Chrome CDP base URL')
-    ap.add_argument('--url', default=DEFAULT_IM_URL, help='Goofish IM URL (read-only)')
+    ap.add_argument('--url', default=DEFAULT_IM_URL, help='Goofish IM URL')
     ap.add_argument('--dry-run', action='store_true', help='Read and log only, do not POST')
+    ap.add_argument('--auto-loop', action='store_true', help='Enable phase-1 whitelist auto-reply (master switch still required)')
     args = ap.parse_args()
 
     fd = acquire_lock()
@@ -292,56 +413,15 @@ def main() -> int:
         log('SKIP another watcher instance is running')
         return 0
     try:
-        try:
-            snapshot = open_im_page(args.cdp, args.url)
-        except Exception as e:
-            log(f'CDP_ERROR err={type(e).__name__}: {str(e)[:160]}')
-            return 1
-
-        convs = snapshot.get('conversations') or []
-        # Deduplicate by nickname inside one run, keeping max unread count.
-        merged = {}
-        for c in convs:
-            name = str(c.get('nickname') or '未知会话').strip()[:60] or '未知会话'
-            try:
-                cnt = max(0, min(99, int(c.get('unread') or 0)))
-            except Exception:
-                continue
-            if cnt > 0:
-                merged[name] = max(merged.get(name, 0), cnt)
-
-        if snapshot.get('login_wall'):
-            log('LOGIN_WALL dedicated Chrome profile not logged in to Xianyu; no alert sent')
-            return 0
-        if not merged:
-            log(f'NO_UNREAD conversations=0 url={snapshot.get("url", "")[:80]}')
-            return 0
-
-        state = load_state()
-        last = state.get('last', {})
-        pending = [(name, cnt) for name, cnt in merged.items() if cnt > int(last.get(name, 0) or 0)]
-        pending.sort(key=lambda x: (-x[1], x[0]))
-
-        if not pending:
-            log(f'NO_NEW_UNREAD conversations={len(merged)} total_unread={sum(merged.values())}')
-            return 0
-
         token = '' if args.dry_run else read_token()
-        sent = 0
-        for name, cnt in pending[:MAX_ALERTS_PER_RUN]:
-            if args.dry_run:
-                log(f'DRY_RUN_ALERT nickname={name} unread={cnt}')
-                sent += 1
-                continue
-            if post_alert(token, name, cnt):
-                last[name] = cnt
-                sent += 1
-            # Failed alerts keep previous state so the next run retries.
-
-        state['last'] = last
-        state['updated_at'] = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-        save_state(state)
-        log(f'RUN_DONE conversations={len(merged)} new={len(pending)} sent={sent} dry_run={args.dry_run}')
+        info = run_once(args, token)
+        if not args.dry_run:
+            post_health(
+                token,
+                anomaly_type=info.get('anomaly_type', ''),
+                anomaly_detail=info.get('anomaly_detail', ''),
+                last_buyer_message=info.get('last_buyer_message', ''),
+            )
         return 0
     finally:
         release_lock(fd)
