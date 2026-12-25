@@ -351,9 +351,9 @@ def decide(payload: Dict[str, Any]) -> Dict[str, Any]:
 def record_result(fingerprint_value: str, conversation: str, intent: str, action: str, confirmed: bool) -> None:
     """发送后回读确认：仅确认发出才记成功指纹，未确认记失败并通知人工、不重发。"""
     safe_conv = redact(conversation, 60)
-    if confirmed and action == 'send':
+    if confirmed and action in ('send', 'auto_reply_sent'):
         db_manager.add_auto_loop_fingerprint(fingerprint_value, safe_conv, intent, 'sent')
-        logger.info(f'[auto_loop] SENT_OK conversation={safe_conv} intent={intent} rule={action}')
+        logger.info(f'[auto_loop] SENT_OK conversation={safe_conv} intent={intent} result={action}')
     else:
         db_manager.add_auto_loop_fingerprint(fingerprint_value, safe_conv, intent, 'failed_no_retry')
         logger.warning(f'[auto_loop] SEND_UNCONFIRMED conversation={safe_conv} intent={intent} no_retry=true')

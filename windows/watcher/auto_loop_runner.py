@@ -220,8 +220,9 @@ def run_auto_loop(cdp_url: str, im_url: str, token: str, conversations: list) ->
             ok = _send_reply(page, reply)
             time.sleep(2.5)
             after = page.evaluate(READ_CHAT_JS)
+            # 回读确认：消息气泡文本包含本次完整回复即认定发出；不重发、不猜测
             readback = any(
-                (not m.get('self') or True) and _sig(m.get('text')) == _sig(reply)
+                _sig(reply) and _sig(reply) in _sig(m.get('text'))
                 for m in (after.get('messages') or [])
             )
             confirmed = bool(ok and readback)

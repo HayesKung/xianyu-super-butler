@@ -30,9 +30,11 @@ try {
     $action = New-ScheduledTaskAction -Execute 'powershell.exe' `
         -Argument "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$script`"$extra"
 
+    # 1-minute day cadence closes the 5-minute unread window where a buyer message
+    # and a human reply can both happen between two polls. Night stays 30 minutes.
     $day = New-ScheduledTaskTrigger -Daily -At '07:00'
     $day.Repetition = (New-ScheduledTaskTrigger -Once -At '07:00' `
-        -RepetitionInterval (New-TimeSpan -Minutes 5) `
+        -RepetitionInterval (New-TimeSpan -Minutes 1) `
         -RepetitionDuration (New-TimeSpan -Hours 16)).Repetition
 
     $night = New-ScheduledTaskTrigger -Daily -At '23:00'
@@ -55,7 +57,7 @@ try {
         -Description 'Read-only Xianyu unread watcher over Chrome DevTools Protocol' `
         -Force | Out-Null
 
-    Write-Log "TASK_INSTALLED $taskName (07:00-23:00/5m, 23:00-07:00/30m)"
+    Write-Log "TASK_INSTALLED $taskName (07:00-23:00/1m, 23:00-07:00/30m, AutoLoop=$AutoLoop)"
     exit 0
 } catch {
     Write-Log "TASK_INSTALL_FAILED $($_.Exception.Message)"

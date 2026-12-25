@@ -247,7 +247,13 @@ def open_im_page(cdp_url: str, im_url: str):
         else:
             # Refresh the read-only view to pick up latest badges.
             page.reload(wait_until='domcontentloaded', timeout=25000)
-            page.wait_for_timeout(1500)
+            page.wait_for_timeout(2500)
+        # Conversation rows load via XHR after DOMContentLoaded; avoid false 0-unread reads.
+        try:
+            page.wait_for_selector('[class*="conversation-item"]', timeout=8000)
+            page.wait_for_timeout(400)
+        except Exception:
+            pass
         return page.evaluate(EXTRACT_JS)
 
 
