@@ -394,7 +394,7 @@ def run_once(args, token: str) -> dict:
     state['last'] = last
     state['updated_at'] = now
     save_state(state)
-    log(f'RUN_DONE conversations={len(merged)} new={len(pending)} sent={sent} dry_run={args.dry_run}')
+    log(f'RUN_DONE conversations={len(merged)} new={len(pending)} sent={sent} dry_run={args.dry_run} auto_loop={args.auto_loop}')
 
     if args.auto_loop and not args.dry_run:
         try:
@@ -413,6 +413,7 @@ def main() -> int:
     ap.add_argument('--dry-run', action='store_true', help='Read and log only, do not POST')
     ap.add_argument('--auto-loop', action='store_true', help='Enable phase-1 whitelist auto-reply (master switch still required)')
     args = ap.parse_args()
+    log(f'RUN_START auto_loop={args.auto_loop} dry_run={args.dry_run}')
 
     fd = acquire_lock()
     if fd is None:

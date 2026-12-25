@@ -8,7 +8,13 @@ $data = Join-Path $root 'data'
 $log = Join-Path $data 'watcher.log'
 if (-not (Test-Path $data)) { New-Item -ItemType Directory -Path $data | Out-Null }
 try {
-    $out = & $python $script @PythonArgs 2>&1
+    # PowerShell 5.1 -File swallows '--auto-loop'; accept 'auto-loop' from task and normalize.
+    $pyArgs = @()
+    foreach ($a in $PythonArgs) {
+        if ($a -eq 'auto-loop' -or $a -eq '--auto-loop') { $pyArgs += '--auto-loop' }
+        else { $pyArgs += $a }
+    }
+    $out = & $python $script @pyArgs 2>&1
     if ($out) { $out | Out-File -FilePath $log -Append -Encoding utf8 }
 } catch {
     ("{0} | watcher | FATAL {1}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $_.Exception.Message) | Out-File -FilePath $log -Append -Encoding utf8

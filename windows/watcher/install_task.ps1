@@ -26,7 +26,8 @@ if ($Uninstall) {
 
 try {
     $script = Join-Path $PSScriptRoot 'watcher.ps1'
-    $extra = if ($AutoLoop) { ' --auto-loop' } else { '' }
+    # Use '-PythonArgs auto-loop' (without --) because powershell.exe -File drops '--auto-loop'.
+    $extra = if ($AutoLoop) { ' -PythonArgs auto-loop' } else { '' }
     $action = New-ScheduledTaskAction -Execute 'powershell.exe' `
         -Argument "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$script`"$extra"
 
