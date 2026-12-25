@@ -21,10 +21,42 @@ DATA_DIR = Path(__file__).resolve().parents[2] / 'data'
 SENT_FILE = DATA_DIR / 'auto_loop_sent.json'
 BUTLER_BASE = os.getenv('WATCHER_BUTLER_BASE', 'http://127.0.0.1:8082')
 MAX_CONVERSATIONS_PER_RUN = 3
+TAKEOVER_MAX_AGE_MIN = 2
 
 READ_CHAT_JS = r"""
 () => {
   const clean = (el) => ((el && (el.innerText || el.textContent)) || '').trim();
+  const parseAgeMin = (el, text) => {
+    const timeEl = el.querySelector('[class*="time"]');
+    const raw = (el.getAttribute('title') || el.getAttribute('data-time') ||
+      (el.parentElement && (el.parentElement.getAttribute('title') || el.parentElement.getAttribute('data-time'))) ||
+      (timeEl ? clean(timeEl) : '') || '').trim();
+    const candidates = [];
+    if (raw) candidates.push(raw);
+    const tail = text.match(/(刚刚|\d+\s*分钟前|\d+\s*小时前|昨天|\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}|\d{1,2}:\d{2})\s*$/);
+    if (tail) candidates.push(tail[1]);
+    const now = Date.now();
+    for (const c of candidates) {
+      const s = String(c).trim();
+      if (/^刚刚/.test(s)) return 0;
+      let m = s.match(/^(\d+)\s*分钟前/); if (m) return parseInt(m[1], 10);
+      m = s.match(/^(\d+)\s*小时前/); if (m) return parseInt(m[1], 10) * 60;
+      if (/^昨天/.test(s)) return 1440;
+      m = s.match(/^(\d{4})-(\d{2})-(\d{2})\s+(\d{2}):(\d{2})/);
+      if (m) {
+        const dt = new Date(+m[1], +m[2] - 1, +m[3], +m[4], +m[5]).getTime();
+        return Math.max(0, Math.round((now - dt) / 60000));
+      }
+      m = s.match(/^(\d{1,2}):(\d{2})/);
+      if (m) {
+        const d = new Date(); d.setHours(+m[1], +m[2], 0, 0);
+        let diff = (now - d.getTime()) / 60000;
+        if (diff < 0) diff += 1440;
+        return Math.round(diff);
+      }
+    }
+    return null;
+  };
   const root = document.querySelector('[class*="chat-container"], [class*="message-list"], [class*="chat-content"], [class*="im-chat"]') || document.body;
   const nodes = Array.from(root.querySelectorAll('[class*="message"], [class*="msg"], [class*="bubble"]'));
   const out = [];
@@ -34,8 +66,9 @@ READ_CHAT_JS = r"""
     if (!t || t.length > 400) continue;
     const cls = (typeof el.className === 'string' ? el.className : '') + ' ' +
       (el.parentElement && typeof el.parentElement.className === 'string' ? el.parentElement.className : '');
-    const self = /self|mine|own|right|sender|me-/i.test(cls);
-    out.push({ text: t, self: self });
+    // Narrow self-bubble match: avoid broad 'own' hitting ant-dr**own**down-trigger.
+    const self = /message-self|msg-self|self-msg|self-message|bubble-self|mine|my-message|from-me|right-align|chat-right|msg-right|sender-self/i.test(cls);
+    out.push({ text: t, self: self, age_min: parseAgeMin(el, t) });
   }
   const risk = /滑块|安全验证|操作频繁|账号异常|访问受限|风控|警告|被限制/.test(clean(document.body || document.documentElement));
   const inputs = Array.from(document.querySelectorAll('textarea, [contenteditable="true"], input[type="text"]'))
@@ -160,16 +193,35 @@ def run_auto_loop(cdp_url: str, im_url: str, token: str, conversations: list) ->
                 continue
             snap = page.evaluate(READ_CHAT_JS)
             msgs = snap.get('messages') or []
-            # 单发送者锁：发现非本程序发出的本方消息 → 判定人工接管，暂停该会话 30 分钟
+            # 单发送者锁（收窄）：仅人工本方气泡距当前 <=2 分钟才触发 30 分钟接管暂停；
+            # 历史人工消息残留不压制自动回复；时间取不到时宁可不暂停也不能误判全会话。
+            takeover_hit = False
             for m in msgs:
-                if m.get('self') and _sig(m.get('text')) not in sent_ledger:
-                    _post('/browser-mode/auto-loop/takeover', token, {
-                        'conversation': nickname, 'reason': '检测到人工在本会话发出消息',
-                    })
-                    log(f'TAKEOVER_DETECTED conversation={nickname[:40]} pause_minutes=30')
-                    handled += 1
-                    break
-            if handled and any(m.get('self') and _sig(m.get('text')) not in sent_ledger for m in msgs):
+                if not (m.get('self') and _sig(m.get('text')) not in sent_ledger):
+                    continue
+                age = m.get('age_min')
+                if age is None:
+                    log(f'TAKEOVER_SKIPPED_UNKNOWN_TIME conversation={nickname[:40]} '
+                        'reason=气泡时间取不到,宁可不暂停也不能误判全会话')
+                    continue
+                try:
+                    age_val = float(age)
+                except Exception:
+                    log(f'TAKEOVER_SKIPPED_UNKNOWN_TIME conversation={nickname[:40]} '
+                        'reason=气泡时间格式不可解析,宁可不暂停也不能误判全会话')
+                    continue
+                if age_val > TAKEOVER_MAX_AGE_MIN:
+                    log(f'TAKEOVER_SKIPPED_STALE conversation={nickname[:40]} age_min={age_val:g} '
+                        'reason=历史人工消息残留(>2分钟)不触发暂停')
+                    continue
+                _post('/browser-mode/auto-loop/takeover', token, {
+                    'conversation': nickname, 'reason': '检测到近2分钟内人工在本会话发出消息',
+                })
+                log(f'TAKEOVER_DETECTED conversation={nickname[:40]} age_min={age_val:g} pause_minutes=30')
+                takeover_hit = True
+                handled += 1
+                break
+            if takeover_hit:
                 continue
 
             buyer_text = ''
