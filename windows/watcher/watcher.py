@@ -12,6 +12,7 @@ import argparse
 import json
 import msvcrt
 import os
+import re
 import sys
 import time
 from datetime import datetime
@@ -41,6 +42,7 @@ EXTRACT_JS = r"""
   const isBadgeText = (s) => /^([1-9]\d{0,2}|99\+)$/.test(s.replace(/\s+/g, ''));
   const rows = [];
   const found = [];
+  const previews = [];
 
   const all = Array.from(document.querySelectorAll('body *'));
 
@@ -60,14 +62,25 @@ EXTRACT_JS = r"""
         unread = Math.max(unread, 1);
       }
     }
-    if (!unread) continue;
+    const lines = clean(row).split(/\n+/).map(s => s.trim()).filter(Boolean);
     let nickname = '';
     const nameEl = row.querySelector('div[style*="font-weight: 500"], [class*="nickname"], [class*="name"]');
     if (nameEl) nickname = clean(nameEl).split(/\n+/)[0].trim();
     if (!nickname || nickname.length > 40) {
-      nickname = clean(row).split(/\n+/).map(s => s.trim()).find(s => s && !isBadgeText(s) && !/^\d{1,2}:\d{2}/.test(s)) || '未知会话';
+      nickname = lines.find(s => s && !isBadgeText(s) && !/^\d{1,2}:\d{2}/.test(s)) || '未知会话';
     }
-    found.push({ nickname: nickname.slice(0, 60), unread: unread });
+    nickname = nickname.slice(0, 60);
+    const timeRe = /^(刚刚|\d+\s*分钟前|\d+\s*小时前|昨天|\d{1,2}:\d{2})$/;
+    const previewTime = lines.length && timeRe.test(lines[lines.length - 1]) ? lines[lines.length - 1] : '';
+    const bodyLines = previewTime ? lines.slice(0, -1) : lines;
+    const preview = (bodyLines.length > 1 ? bodyLines[bodyLines.length - 1] : '').slice(0, 200);
+    // Only explicit "我：" prefix; broad class matching hits ant-dr**own**down-trigger.
+    const selfPreview = /^我[:：]|^(我\s)/.test(preview);
+    if (nickname && nickname !== '未知会话') {
+      previews.push({ nickname: nickname, preview: preview, preview_time: previewTime, self_preview: selfPreview, unread: unread });
+    }
+    if (!unread) continue;
+    found.push({ nickname: nickname, unread: unread });
     rows.push(row);
   }
 
@@ -155,6 +168,7 @@ EXTRACT_JS = r"""
     (found.length > 0 || /消息|会话|全部|未读|拍下/.test(bodyText));
   return {
     conversations: found,
+    previews: previews,
     title: document.title || '',
     url: location.href || '',
     login_wall: loginWall,
@@ -201,6 +215,8 @@ def load_state() -> dict:
         try:
             data = json.loads(STATE_FILE.read_text(encoding='utf-8'))
             if isinstance(data.get('last'), dict):
+                if not isinstance(data.get('previews'), dict):
+                    data['previews'] = {}
                 return data
         except Exception:
             pass
@@ -355,22 +371,43 @@ def run_once(args, token: str) -> dict:
 
     state = load_state()
     prev_last = dict(state.get('last', {}))
+    prev_previews = dict(state.get('previews', {}))
     last = dict(prev_last)
     pending = [(name, cnt) for name, cnt in merged.items() if cnt > int(last.get(name, 0) or 0)]
     pending.sort(key=lambda x: (-x[1], x[0]))
+    pending_names = {n for n, _ in pending[:MAX_ALERTS_PER_RUN]}
 
-    if not pending:
-        # 同步所有会话的当前未读数（含归零），避免「清零后新消息数不超过旧值」漏报
-        for name, cnt in merged.items():
-            last[name] = cnt
-        for old_name in list(last.keys()):
-            if old_name not in merged:
-                last[old_name] = 0
-        state['last'] = last
-        state['updated_at'] = now
-        save_state(state)
-        log(f'NO_NEW_UNREAD conversations={len(merged)} total_unread={sum(merged.values())}')
-        return {'anomaly_type': '', 'anomaly_detail': '', 'last_buyer_message': ''}
+    # 第二条发现信号：未读角标为 0 但会话预览出现新消息（活跃会话自动已读、浏览器有通知）
+    # 同一昵称可能有多条会话行，因此按昵称保存预览列表；人工本方消息由 runner 接管暂停兜底，不在此处误过滤。
+    fresh_time = re.compile(r'^(刚刚|\d+\s*分钟前|\d{1,2}:\d{2})$')
+    cur_previews = {}
+    for p in (snapshot.get('previews') or []):
+        name = str(p.get('nickname') or '').strip()[:60]
+        if name and name not in ('未知会话', '消息', '通知消息'):
+            cur_previews.setdefault(name, []).append(str(p.get('preview') or '').strip()[:200])
+    preview_new = []
+    for p in (snapshot.get('previews') or []):
+        name = str(p.get('nickname') or '').strip()[:60]
+        txt = str(p.get('preview') or '').strip()
+        t = str(p.get('preview_time') or '').strip()
+        if not name or name in ('未知会话', '消息', '通知消息'):
+            continue
+        if not txt or not fresh_time.match(t):
+            continue
+        if name in pending_names or name not in prev_previews:
+            continue  # 首次运行只建立基线，不把历史消息当新消息
+        old_list = prev_previews.get(name) or []
+        if isinstance(old_list, str):
+            old_list = [old_list]
+        if txt not in old_list and name not in preview_new:
+            preview_new.append(name)
+            log(f'PREVIEW_NEW nickname={name} time={t} preview_len={len(txt)}')
+
+    auto_targets = []
+    for n in [x[0] for x in pending[:MAX_ALERTS_PER_RUN]] + preview_new:
+        if n not in auto_targets:
+            auto_targets.append(n)
+    auto_targets = auto_targets[:MAX_ALERTS_PER_RUN]
 
     failed = set()
     sent = 0
@@ -392,18 +429,25 @@ def run_once(args, token: str) -> dict:
         if old_name not in merged:
             last[old_name] = 0
     state['last'] = last
+    state['previews'] = cur_previews
     state['updated_at'] = now
     save_state(state)
-    log(f'RUN_DONE conversations={len(merged)} new={len(pending)} sent={sent} dry_run={args.dry_run} auto_loop={args.auto_loop}')
+    if not pending and not preview_new:
+        log(f'NO_NEW_UNREAD conversations={len(merged)} total_unread={sum(merged.values())}')
+    else:
+        log(f'RUN_DONE conversations={len(merged)} new={len(pending)} sent={sent} '
+            f'preview_new={len(preview_new)} auto_targets={len(auto_targets)} '
+            f'dry_run={args.dry_run} auto_loop={args.auto_loop}')
 
-    if args.auto_loop and not args.dry_run:
+    if args.auto_loop and not args.dry_run and auto_targets:
         try:
             from auto_loop_runner import run_auto_loop
-            run_auto_loop(args.cdp, args.url, token, [n for n, _ in pending[:MAX_ALERTS_PER_RUN]])
+            run_auto_loop(args.cdp, args.url, token, auto_targets)
         except Exception as e:
             log(f'AUTO_LOOP_ERROR err={type(e).__name__}: {str(e)[:160]}')
 
-    return {'anomaly_type': '', 'anomaly_detail': '', 'last_buyer_message': now}
+    return {'anomaly_type': '', 'anomaly_detail': '',
+            'last_buyer_message': now if (pending or preview_new) else ''}
 
 
 def main() -> int:
