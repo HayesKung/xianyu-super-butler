@@ -1,7 +1,7 @@
 param([string[]]$PythonArgs)
 $ErrorActionPreference = 'Stop'
 # ASCII-only comments (Windows PowerShell 5.1 parses UTF-8 without BOM as local codepage).
-$root = Split-Path -Parent $PSScriptRoot
+$root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 $python = Join-Path $root '.venv\Scripts\python.exe'
 $script = Join-Path $PSScriptRoot 'watcher.py'
 $data = Join-Path $root 'data'

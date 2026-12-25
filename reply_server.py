@@ -795,41 +795,60 @@ async def report_watcher_health(request: Request, payload: HealthReportIn):
         patch.update({'last_anomaly_type': '', 'anomaly_streak': 0})
 
     health = db_manager.upsert_watcher_health(patch)
-    alerts = []
+    alerts = _evaluate_health_alerts(health, (payload.anomaly_detail or '')[:80])
+    return {'success': True, 'health': health, 'alerts': alerts}
+
+
+def _evaluate_health_alerts(health: Dict[str, Any], anomaly_detail: str = '') -> list:
+    """心跳 >15 分钟或异常连续 3 轮 → Telegram 告警（15 分钟去重）；仅供健康监控使用。"""
+    now_ts = time.time()
+    now_str = time.strftime('%Y-%m-%d %H:%M:%S')
     heartbeat_ts = _parse_iso_ts(health.get('last_heartbeat', ''))
     stale = heartbeat_ts is None or (now_ts - heartbeat_ts) > 15 * 60
     repeat_anomaly = int(health.get('anomaly_streak') or 0) >= 3
-
+    if not (stale or repeat_anomaly):
+        return []
+    signal = 'watcher_heartbeat_stale' if stale else 'page_anomaly_repeat'
+    if stale and repeat_anomaly:
+        signal = 'watcher_heartbeat_stale+page_anomaly_repeat'
     last_alert_sig = health.get('last_alert_signal') or ''
     last_alert_ts = _parse_iso_ts(health.get('last_alert_at', ''))
     can_alert = last_alert_ts is None or (now_ts - last_alert_ts) >= 15 * 60
+    if not (can_alert or last_alert_sig != signal):
+        return []
+    import push_notify
+    last_normal = health.get('last_heartbeat') or '无记录'
+    detail = (
+        f'异常信号：{signal}\n'
+        f'最后正常心跳：{last_normal}\n'
+        f'最近买家消息：{health.get("last_buyer_message") or "无记录"}\n'
+        f'页面异常：{health.get("last_anomaly_type") or "无"}（连续 {health.get("anomaly_streak") or 0} 轮）\n'
+        f'说明：仅通知，不自动重登/扫码'
+    )
+    logger.warning(f'[health_alert] signal={signal} last_normal={last_normal} streak={health.get("anomaly_streak")}')
+    push_notify.notify(
+        '闲鱼健康告警',
+        account='watcher',
+        buyer=signal,
+        summary=detail,
+        result=anomaly_detail,
+        urgent=True,
+    )
+    db_manager.upsert_watcher_health({'last_alert_signal': signal, 'last_alert_at': now_str})
+    return [signal]
 
-    if stale or repeat_anomaly:
-        signal = 'watcher_heartbeat_stale' if stale else 'page_anomaly_repeat'
-        if signal == 'watcher_heartbeat_stale' and repeat_anomaly:
-            signal = 'watcher_heartbeat_stale+page_anomaly_repeat'
-        if can_alert or last_alert_sig != signal:
-            import push_notify
-            last_normal = health.get('last_heartbeat') or '无记录'
-            detail = (
-                f'异常信号：{signal}\n'
-                f'最后正常心跳：{last_normal}\n'
-                f'最近买家消息：{health.get("last_buyer_message") or "无记录"}\n'
-                f'页面异常：{health.get("last_anomaly_type") or "无"}（连续 {health.get("anomaly_streak") or 0} 轮）\n'
-                f'说明：仅通知，不自动重登/扫码'
-            )
-            logger.warning(f'[health_alert] signal={signal} last_normal={last_normal} streak={health.get("anomaly_streak")}')
-            push_notify.notify(
-                '闲鱼健康告警',
-                account='watcher',
-                buyer=signal,
-                summary=detail,
-                result=payload.anomaly_detail[:80],
-                urgent=True,
-            )
-            db_manager.upsert_watcher_health({'last_alert_signal': signal, 'last_alert_at': now_str})
-            alerts.append(signal)
-    return {'success': True, 'health': health, 'alerts': alerts}
+
+@app.on_event('startup')
+async def _start_health_monitor():
+    """服务端独立巡检：即使 watcher 任务完全停摆也能触发心跳超时告警。"""
+    async def _loop():
+        while True:
+            try:
+                _evaluate_health_alerts(db_manager.get_watcher_health())
+            except Exception as e:
+                logger.warning(f'[health_monitor] check failed: {type(e).__name__}')
+            await asyncio.sleep(120)
+    asyncio.create_task(_loop())
 
 
 def _auto_switch_file() -> str:
@@ -860,6 +879,7 @@ def get_health_status(request: Request):
     if not _is_loopback_request(request):
         raise HTTPException(status_code=403, detail='仅本机回环来源可查看健康状态')
     health = db_manager.get_watcher_health()
+    _evaluate_health_alerts(health)
     loop = db_manager.get_auto_loop_state()
     now_ts = time.time()
     hb = _parse_iso_ts(health.get('last_heartbeat', ''))

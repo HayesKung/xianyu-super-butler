@@ -6,7 +6,7 @@ param([switch]$Uninstall, [switch]$AutoLoop)
 
 $ErrorActionPreference = 'Stop'
 $taskName = 'XianyuWatcherReadOnly'
-$data = Join-Path (Split-Path -Parent $PSScriptRoot) 'data'
+$data = Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'data'
 if (-not (Test-Path $data)) { New-Item -ItemType Directory -Path $data | Out-Null }
 $log = Join-Path $data 'watcher.log'
 
